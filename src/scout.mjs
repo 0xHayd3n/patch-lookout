@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { access, link, mkdir, open, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { clean, githubChanges, moddbChanges, publicGet, targetSnapshot } from './sources.mjs';
+import { run } from './runner.mjs';
 
 const repoName = /^[\w.-]{1,100}\/[\w.-]{1,100}$/;
 const refName = /^[a-zA-Z0-9._/-]{1,180}$/;
@@ -133,18 +134,22 @@ async function queueOne(dir, target, proposal) {
     }
     const id = digest([targetKey, proposal.evidenceId]);
     const file = join(jobs, `${id}.json`);
-    const created = await createOnce(file, { id, state: 'queued-local', targetKey, target, proposal });
+    const created = await createOnce(file, { id, state: 'queued-local', queuedAt: new Date().toISOString(), targetKey, target, proposal });
     return { status: created ? 'queued' : 'already-queued', file };
   } finally { await lock.close(); await rm(lockPath); }
 }
 
-export async function execute(command, flags, { get = publicGet } = {}) {
-  if (!['scan', 'event', 'review'].includes(command)) throw new Error('Expected scan, event, or review (see --help)');
+export async function execute(command, flags, dependencies = {}) {
+  const { get = publicGet } = dependencies;
+  const runner = ['plan', 'prepare', 'deliver'].includes(command);
+  if (!runner && !['scan', 'event', 'review'].includes(command)) throw new Error('Unknown command (see --help)');
   if (!flags.config) throw new Error('--config is required');
   if (flags.queue && command !== 'review') throw new Error('--queue is only for review');
-  if (command !== 'scan' && !flags.input) throw new Error('--input is required');
-  const cfg = settings(await json(flags.config));
+  if (['review', 'event'].includes(command) && !flags.input) throw new Error('--input is required');
+  const raw = await json(flags.config);
+  const cfg = settings(raw);
   const dir = resolve(flags['state-dir'] ?? join(dirname(resolve(flags.config)), '.upstream-scout'));
+  if (runner) return run(command, cfg.target, raw.execution, dir, new Set(cfg.sources.map(sourceIdentity)), flags, dependencies);
   if (command === 'scan') return scan(cfg, dir, get);
   if (command === 'event') {
     const event = eventWake(await json(flags.input));

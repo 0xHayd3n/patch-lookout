@@ -1,0 +1,11 @@
+{
+  "target": { "repository": "your-org/your-product", "ref": "main" },
+  "sources": [{ "id": "upstream", "kind": "github-releases", "repository": "source-owner/source-repo" }],
+  "execution": {
+    "allowDraftWrites": false,
+    "checkout": "/absolute/path/to/a/dedicated-target-clone",
+    "paths": ["src/", "test/new-feature.test.mjs"],
+    "projectChecks": [{ "name": "Project regression gate", "argv": ["node", "/trusted/checks/project.mjs"] }],
+    "acceptanceChecks": [{ "name": "Owner acceptance gate", "argv": ["node", "/trusted/checks/acceptance.mjs"] }]
+  }
+}

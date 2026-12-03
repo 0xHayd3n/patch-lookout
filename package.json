@@ -1,11 +1,15 @@
 {
   "name": "upstream-scout",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Turn opted-in upstream releases into evidence packets and safe, local draft jobs",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/0xHayd3n/upstream-scout.git" },
+  "keywords": ["pi-package", "github", "agent-skills"],
+  "description": "Scout opted-in sources and maintain one verified draft PR per GitHub destination",
   "type": "module",
   "engines": { "node": ">=22" },
   "bin": { "upstream-scout": "./bin/scout.mjs" },
-  "files": ["bin", "src", "examples", "integrations", "test"],
+  "files": ["bin", "src", "examples", "integrations", "skills", "test"],
+  "pi": { "skills": ["./skills/upstream-scout"] },
   "scripts": { "test": "node --test" }
 }
