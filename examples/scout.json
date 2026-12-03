@@ -1,0 +1,7 @@
+{
+  "target": { "repository": "your-org/your-product", "ref": "main" },
+  "sources": [
+    { "id": "upstream", "kind": "github-releases", "repository": "source-owner/source-repo", "limit": 5 },
+    { "id": "reference-listing", "kind": "moddb-listing", "url": "https://www.moddb.com/mods/your-opted-in-mod/downloads/your-listing" }
+  ]
+}

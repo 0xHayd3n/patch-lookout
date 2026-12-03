@@ -1,0 +1,169 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { access, link, mkdir, open, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { clean, githubChanges, moddbChanges, publicGet, targetSnapshot } from './sources.mjs';
+
+const repoName = /^[\w.-]{1,100}\/[\w.-]{1,100}$/;
+const refName = /^[a-zA-Z0-9._/-]{1,180}$/;
+const slug = /^[a-z0-9][a-z0-9-]{0,79}$/;
+const idPattern = /^[a-f0-9]{64}$/;
+const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+async function json(path) { return JSON.parse(await readFile(path, 'utf8')); }
+function validRepo(repo) { return typeof repo === 'string' && repoName.test(repo) && !repo.split('/').some(part => /^\.{1,2}$/.test(part)); }
+function validRef(ref) { return typeof ref === 'string' && refName.test(ref) && !ref.split('/').some(part => !part || /^\.{1,2}$/.test(part)); }
+function readSource(s) {
+  if (!s || typeof s.id !== 'string' || !slug.test(s.id)) throw new Error('Each source needs a stable lowercase id');
+  if (s.kind === 'github-releases' && validRepo(s.repository)) {
+    const limit = s.limit ?? 5;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 5 || (s.branch != null && !validRef(s.branch))) throw new Error(`Invalid release limit or branch for ${s.id}`);
+    return { kind: s.kind, id: s.id, repository: s.repository, limit, branch: s.branch };
+  }
+  if (s.kind === 'moddb-listing' && /^https:\/\/www\.moddb\.com\/mods\/[a-z0-9_-]+\/downloads\/[a-z0-9_-]+\/?$/i.test(s.url ?? '')) {
+    return { kind: s.kind, id: s.id, url: s.url.replace(/\/$/, '') };
+  }
+  throw new Error(`Unsupported opt-in source: ${s.id}`);
+}
+function settings(raw) {
+  const t = raw?.target;
+  if (!validRepo(t?.repository) || !validRef(t?.ref)) throw new Error('target must specify a GitHub repository and branch ref');
+  if (!Array.isArray(raw.sources) || !raw.sources.length || raw.sources.length > 20) throw new Error('Configure 1–20 opted-in sources');
+  const sources = raw.sources.map(readSource);
+  if (new Set(sources.map(s => s.id)).size !== sources.length) throw new Error('Source ids must be unique');
+  return { target: { repository: t.repository, ref: t.ref }, sources };
+}
+const sourceIdentity = source => [source.kind, source.id, source.repository?.toLowerCase() ?? source.url].join(':');
+async function createOnce(file, data) {
+  await mkdir(dirname(file), { recursive: true });
+  const temp = `${file}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temp, JSON.stringify(data, null, 2) + '\n', { flag: 'wx' });
+    // Hard-link only a complete file, and never overwrite an immutable packet or queued job.
+    await link(temp, file);
+    return true;
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    return false;
+  } finally { await rm(temp, { force: true }); }
+}
+
+const keyFor = target => `${target.repository.toLowerCase()}:${target.ref}`;
+const reviewFile = (dir, target, id) => join(dir, 'reviewed', `${digest([keyFor(target), id])}.json`);
+async function exists(path) {
+  try { await access(path); return true; }
+  catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+}
+async function saveEvidence(dir, target, source, item) {
+  const sourceKey = sourceIdentity(source);
+  const id = digest([sourceKey, item.kind, item.item, item.title, item.updatedAt, clean(item.notes), item.kind === 'branch-delta' ? item.url : null]);
+  const packet = { ...item, id, sourceId: source.id, sourceKey };
+  return {
+    ...packet, isNew: await createOnce(join(dir, 'evidence', `${id}.json`), packet),
+    needsReview: !await exists(reviewFile(dir, target, id))
+  };
+}
+async function scan(cfg, dir, get, event) {
+  const chosen = event ? cfg.sources.filter(s => s.kind === 'github-releases' && s.repository.toLowerCase() === event.repository) : cfg.sources;
+  if (!chosen.length) return { status: 'ignored', reason: 'Repository is not opted in', evidence: [] };
+  const target = await targetSnapshot(get, cfg.target);
+  const sources = [];
+  const evidence = [];
+  for (const s of chosen) {
+    let items;
+    try { items = s.kind === 'github-releases' ? await githubChanges(get, s, event?.releaseId) : await moddbChanges(get, s); }
+    catch (error) { sources.push({ id: s.id, status: 'unavailable', reason: error.message }); continue; }
+    const rows = [];
+    for (const item of items) rows.push(await saveEvidence(dir, target, s, item));
+    evidence.push(...rows);
+    sources.push({ id: s.id, status: rows.length ? 'checked' : 'no-published-updates', evidence: rows.map(row => row.id) });
+  }
+  return { status: 'scanned', target, sources, evidence };
+}
+function eventWake(payload) {
+  if (['published', 'edited'].includes(payload?.action) && validRepo(payload.repository?.full_name) && Number.isSafeInteger(payload.release?.id) && payload.release.id > 0) {
+    return { repository: payload.repository.full_name.toLowerCase(), releaseId: payload.release.id };
+  }
+  return null;
+}
+
+function required(value, field, limit = 2000) {
+  if (typeof value !== 'string' || !value.trim() || value.length > limit) throw new Error(`Missing or too long: ${field}`);
+  return value.trim();
+}
+async function reviewed(dir, cfg, input) {
+  const { candidates } = await json(input);
+  if (!Array.isArray(candidates) || candidates.length > 25) throw new Error('Expected ranked candidates (0–25)');
+  const allowed = new Set(cfg.sources.map(sourceIdentity));
+  const ranked = [];
+  for (const c of candidates) {
+    if (typeof c?.evidenceId !== 'string' || !idPattern.test(c.evidenceId) || typeof c.feature !== 'string' || !slug.test(c.feature) || !['draft', 'skip', 'hold'].includes(c.decision)) throw new Error('Each candidate needs an evidence id, stable feature id and draft/skip/hold decision');
+    const source = await json(join(dir, 'evidence', `${c.evidenceId}.json`));
+    if (!allowed.has(source.sourceKey)) throw new Error('Candidate is not from an opted-in source');
+    const citation = required(c.citation, 'upstream citation');
+    if (clean(citation).length < 8 || !clean(source.notes).includes(clean(citation))) throw new Error('Citation must be an excerpt of the collected upstream evidence');
+    const row = {
+      rank: ranked.length + 1, evidenceId: c.evidenceId, sourceUrl: source.url, feature: c.feature, decision: c.decision,
+      title: required(c.title, 'title', 140), citation, reason: required(c.reason, 'reason'), targetEvidence: required(c.targetEvidence, 'destination evidence')
+    };
+    if (c.decision === 'draft') {
+      row.acceptance = required(c.acceptance, 'focused acceptance check');
+      if (!['original', 'licensed'].includes(c.reuse)) throw new Error('A draft needs an original implementation or verified reuse rights');
+      row.reuse = c.reuse;
+      if (c.reuse === 'licensed') row.licenseEvidence = required(c.licenseEvidence, 'license evidence');
+    }
+    ranked.push(row);
+  }
+  return ranked;
+}
+
+async function queueOne(dir, target, proposal) {
+  const jobs = join(dir, 'jobs');
+  const lockPath = join(dir, 'queue.lock');
+  await mkdir(jobs, { recursive: true });
+  let lock;
+  try { lock = await open(lockPath, 'wx'); }
+  catch (error) { if (error.code === 'EEXIST') return { status: 'busy', message: 'Queue is locked; retry without changing the review.' }; throw error; }
+  try {
+    const targetKey = keyFor(target);
+    for (const f of await readdir(jobs)) {
+      if (!/^[a-f0-9]{64}\.json$/.test(f)) continue;
+      const job = await json(join(jobs, f));
+      if (job.targetKey === targetKey && (job.proposal.evidenceId === proposal.evidenceId || job.proposal.feature === proposal.feature)) {
+        return { status: 'already-queued', file: join(jobs, f) };
+      }
+    }
+    const id = digest([targetKey, proposal.evidenceId]);
+    const file = join(jobs, `${id}.json`);
+    const created = await createOnce(file, { id, state: 'queued-local', targetKey, target, proposal });
+    return { status: created ? 'queued' : 'already-queued', file };
+  } finally { await lock.close(); await rm(lockPath); }
+}
+
+export async function execute(command, flags, { get = publicGet } = {}) {
+  if (!['scan', 'event', 'review'].includes(command)) throw new Error('Expected scan, event, or review (see --help)');
+  if (!flags.config) throw new Error('--config is required');
+  if (flags.queue && command !== 'review') throw new Error('--queue is only for review');
+  if (command !== 'scan' && !flags.input) throw new Error('--input is required');
+  const cfg = settings(await json(flags.config));
+  const dir = resolve(flags['state-dir'] ?? join(dirname(resolve(flags.config)), '.upstream-scout'));
+  if (command === 'scan') return scan(cfg, dir, get);
+  if (command === 'event') {
+    const event = eventWake(await json(flags.input));
+    return event ? scan(cfg, dir, get, event) : { status: 'ignored', reason: 'Not a published or edited release event', evidence: [] };
+  }
+  const candidates = await reviewed(dir, cfg, flags.input);
+  const proposal = candidates.find(c => c.decision === 'draft');
+  let queue = { status: 'not-requested' };
+  if (flags.queue) {
+    if (!proposal) queue = { status: 'no-eligible-candidate' };
+    else {
+      const target = await targetSnapshot(get, cfg.target);
+      queue = target.prsMayBeTruncated ? { status: 'held', reason: 'Open PR list exceeds the first page' } : await queueOne(dir, target, proposal);
+    }
+  }
+  if (queue.status !== 'busy' && queue.status !== 'held') {
+    for (const id of new Set(candidates.map(c => c.evidenceId))) {
+      await createOnce(reviewFile(dir, cfg.target, id), { evidenceId: id, candidates: candidates.filter(c => c.evidenceId === id) });
+    }
+  }
+  return { status: 'reviewed', candidates, queue };
+}

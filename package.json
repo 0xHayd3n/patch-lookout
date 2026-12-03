@@ -1,0 +1,11 @@
+{
+  "name": "upstream-scout",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Turn opted-in upstream releases into evidence packets and safe, local draft jobs",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "bin": { "upstream-scout": "./bin/scout.mjs" },
+  "files": ["bin", "src", "examples", "integrations", "test"],
+  "scripts": { "test": "node --test" }
+}
