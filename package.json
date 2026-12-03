@@ -1,6 +1,6 @@
 {
   "name": "patch-lookout",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/0xHayd3n/patch-lookout.git" },

@@ -99,6 +99,12 @@ test('a verified draft is recovered on duplicate delivery, updated in place, and
   const beforeQueue = git(f.checkout, ['worktree', 'list', '--porcelain']);
   await f.note(3, 'third');
   assert((await f.call('plan')).backlog.includes('third'));
+  await f.call('decide', { feature: 'third', decision: 'later', reason: 'No build until priorities change.' });
+  assert(!(await f.call('plan')).backlog.includes('third'));
+  await f.call('decide', { feature: 'first', decision: 'dismiss', reason: 'Pause the active draft.' });
+  assert.equal((await f.call('plan')).blockedByChoice, true);
+  assert.equal(f.bareGit(['rev-parse', f.prs[0].head.ref]), opened.candidate);
+  await f.call('decide', { feature: 'first', decision: 'build-next', reason: 'Continue the same draft.' });
   assert.equal((await f.call('prepare')).status, 'held');
   assert.equal(git(f.checkout, ['worktree', 'list', '--porcelain']), beforeQueue);
   await assert.rejects(f.related(first.evidence.id, 1), /already reached/);

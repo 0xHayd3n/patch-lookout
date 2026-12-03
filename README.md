@@ -9,8 +9,10 @@ flowchart TD
     B --> C[Upstream source evidence]
     S --> C2[Local-check evidence: pinned target and log excerpt]
     C --> R[Rank against the target]
+    B --> X[Source health and outage notices]
     C2 --> R
-    R --> D{One draft already open?}
+    R --> K[Inbox with decisions and overlap warnings]
+    K --> D{One draft already open?}
     D -->|No| E[Pick the next eligible job]
     D -->|Yes, same goal| E2[Prepare an update to that draft]
     D -->|Yes, unrelated| W[Keep idea in backlog; no branch]
@@ -32,7 +34,7 @@ flowchart TD
 For Pi-compatible agents (including T3's Pi runtime), install the pinned Git package and reload the agent session:
 
 ```sh
-pi install git:github.com/0xHayd3n/patch-lookout@v0.5.0
+pi install git:github.com/0xHayd3n/patch-lookout@v0.6.0
 ```
 
 In chat, say **“Enable Patch Lookout for this repo”** or invoke `/skill:patch-lookout`. For other agents, clone this repo, use the skill under [`skills/patch-lookout`](skills/patch-lookout/SKILL.md), or call `node bin/patch-lookout.mjs` from the checkout. Node 22+ is required; Git and authenticated GitHub CLI are also required for draft delivery. There is no hosted backend or npm registry install.
@@ -57,6 +59,7 @@ Give the scan to your agent. The agent compares behavior, inspects overlapping P
 
 ```json
 {
+  "targetSha": "<target.sha from scan or sweep>",
   "candidates": [{
     "evidenceId": "<id from scan or sweep>",
     "feature": "keyboard-settings-navigation",
@@ -65,6 +68,7 @@ Give the scan to your agent. The agent compares behavior, inspects overlapping P
     "citation": "Exact excerpt from the upstream notes or local-check log",
     "reason": "The target has no keyboard entry to Settings",
     "targetEvidence": "Pinned target path or PR showing the gap",
+    "paths": ["src/settings.js"],
     "acceptance": "Open, change and close Settings using only a keyboard",
     "reuse": "original"
   }]
@@ -72,6 +76,25 @@ Give the scan to your agent. The agent compares behavior, inspects overlapping P
 ```
 
 Use `hold` or `skip` when work is not eligible; those rows do not need `acceptance` or `reuse`. Licensed reuse requires `reuse: "licensed"` and `licenseEvidence`. The CLI verifies that the quote occurs in captured notes; it does not infer target behavior, prove licensing, or choose candidates without an agent. `review --input <ranked.json>` records decisions; add `--queue` to queue at most the first eligible job. The same destination and feature or evidence cannot create a duplicate job in the same state directory. Scan/event/review never write to GitHub.
+
+## Recommendation inbox
+
+Reviews create local cards for draft and hold recommendations, with source evidence, the target gap, and the proposed test. List them with `inbox` (`--all` includes hidden decisions). Decisions are local and do not create or change a GitHub PR:
+
+```sh
+patch-lookout inbox --config /path/to/lookout.json
+patch-lookout decide --config /path/to/lookout.json --feature keyboard-settings-navigation --decision later --reason "Wait for the settings redesign."
+```
+
+`build-next` prioritizes the idea when it is separately queued and eligible; it does not queue or publish it on its own. `later` and `dismiss` hide the card and prevent it from advancing through the draft lane; neither closes an existing draft. Use `decide` again to change your mind. Reuse the same `feature` id across releases or supply `aliases` (up to eight known ids for that same idea) to carry decisions and reasons across renamed cards. This is explicit identity matching, not automatic detection of paraphrases. A review reports suppressed ideas separately, so reporters can omit them from the shortlist.
+
+### PR overlap warnings
+
+Include a candidate's likely destination file names as `paths` in the ranked review (up to 25 exact repo-relative names, no globs). The review checks against open PRs on the target branch and reports matching paths. To also compare pending changes from one fork source, opt in with `"overlap": { "upstream": { "repository": "original-owner/original-repo", "ref": "main" } }` in the config. This reference is **not** a watched release source. The comparison pins both ends and checks files from GitHub's incoming comparison. The report includes coverage; capped or failed lookups do not produce a clean result. Exact-path matches (including GitHub's reported rename paths) are advisory, not proof of conflicts or mergeability. Candidates without paths are not assessed.
+
+### Source health
+
+`scan` reports `baseline`, `changed`, `unchanged`, or `failed` per source. Two consecutive failed full polls trigger one `repeated-failure` notice; a successful poll then reports `recovered` once. Failures preserve the last success and fingerprint. Use `patch-lookout health --config /path/to/lookout.json` to inspect saved status without fetching anything. A release-event fetch does not count as a full poll. Missed scheduler runs do not count as a failed fetch; use the host's scheduler history to catch those.
 
 ## Fix sweep (opt-in)
 

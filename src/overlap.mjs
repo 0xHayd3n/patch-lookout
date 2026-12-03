@@ -20,10 +20,14 @@ function filePaths(files) {
 }
 const failure = e => String(e.message ?? 'File list unavailable').slice(0, 220);
 
-export async function overlap(get, target, rows, upstream) {
+export async function overlap(get, target, rows, upstream, reviewedSha) {
   const checkedAt = new Date().toISOString();
   if (!rows.some(c => c.paths.length)) return null;
-  if (!target) return { status: 'unavailable', checkedAt, disclaimer, reason: 'Target commit or open PR list was not available', candidates: [] };
+  if (!target || (reviewedSha && reviewedSha !== target.sha)) return {
+    status: 'unavailable', advisory: true, checkedAt, disclaimer,
+    reason: target ? 'Target advanced since this review' : 'Target commit or open PR list was not available',
+    candidates: rows.map(c => ({ feature: c.feature, status: c.paths.length ? 'incomplete' : 'not-assessed' }))
+  };
   const prs = target.openPulls.slice(0, prLimit);
   const prFiles = [];
   let truncated = target.prsMayBeTruncated || target.openPulls.length > prLimit;

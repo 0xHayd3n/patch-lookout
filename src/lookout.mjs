@@ -205,7 +205,7 @@ export async function execute(command, flags, dependencies = {}) {
   const review = await json(flags.input);
   const candidates = await reviewed(dir, cfg, review);
   const target = flags.queue || candidates.some(c => c.paths.length) ? await targetSnapshot(get, cfg.target).catch(() => null) : null;
-  const warnings = await overlap(get, target, candidates, cfg.sync);
+  const warnings = await overlap(get, target, candidates, cfg.sync, review.targetSha);
   if (warnings?.candidates.length) {
     for (const [i, row] of candidates.entries()) row.overlap = warnings.candidates[i];
   }
