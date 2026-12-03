@@ -5,6 +5,7 @@ import { clean, githubChanges, moddbChanges, publicGet, targetSnapshot } from '.
 import { run } from './runner.mjs';
 import { configureSweep, matchingProbe, sweepChecks } from './checks.mjs';
 import { parked, save } from './state.mjs';
+import { aliasesFor, decide, inbox, recordInbox } from './inbox.mjs';
 
 const repoName = /^[\w.-]{1,100}\/[\w.-]{1,100}$/;
 const refName = /^[a-zA-Z0-9._/-]{1,180}$/;
@@ -106,6 +107,7 @@ async function reviewed(dir, cfg, { candidates }) {
     if (clean(citation).length < 8 || !clean(source.notes).includes(clean(citation))) throw new Error('Citation must be an excerpt of the collected evidence');
     const row = {
       rank: ranked.length + 1, evidenceId: c.evidenceId, sourceUrl: source.url, feature: c.feature, decision: c.decision,
+      aliases: aliasesFor(c),
       title: required(c.title, 'title', 140), citation, reason: required(c.reason, 'reason'), targetEvidence: required(c.targetEvidence, 'destination evidence')
     };
     if (source.localCheck) row.localCheck = source.localCheck;
@@ -170,7 +172,7 @@ async function queueOne(dir, target, candidates, reviewedSha) {
 export async function execute(command, flags, dependencies = {}) {
   const { get = publicGet } = dependencies;
   const runner = ['plan', 'prepare', 'deliver', 'resume'].includes(command);
-  if (!runner && !['scan', 'sweep', 'event', 'review'].includes(command)) throw new Error('Unknown command (see --help)');
+  if (!runner && !['scan', 'sweep', 'event', 'review', 'inbox', 'decide'].includes(command)) throw new Error('Unknown command (see --help)');
   if (!flags.config) throw new Error('--config is required');
   if (flags.queue && command !== 'review') throw new Error('--queue is only for review');
   if (['review', 'event'].includes(command) && !flags.input) throw new Error('--input is required');
@@ -178,6 +180,8 @@ export async function execute(command, flags, dependencies = {}) {
   const cfg = settings(raw);
   const dir = resolve(flags['state-dir'] ?? join(dirname(resolve(flags.config)), '.patch-lookout'));
   if (runner) return run(command, cfg.target, raw.execution, dir, new Set(cfg.sources.map(sourceIdentity)), flags, dependencies, cfg.sweep);
+  if (command === 'inbox') return inbox(dir, cfg.target, flags);
+  if (command === 'decide') return decide(dir, cfg.target, flags);
   if (command === 'sweep') {
     const { findings, ...result } = await sweepChecks(dir, cfg.target, cfg.sweep, dependencies);
     const evidence = [];
@@ -191,12 +195,14 @@ export async function execute(command, flags, dependencies = {}) {
   }
   const review = await json(flags.input);
   const candidates = await reviewed(dir, cfg, review);
+  const cards = await recordInbox(dir, cfg.target, candidates);
+  if (cards.status === 'busy') return { status: 'reviewed', candidates, queue: { status: 'busy', reason: cards.reason } };
   let queue = { status: 'not-requested' };
   if (flags.queue) {
-    if (!candidates.length) queue = { status: 'no-eligible-candidate' };
+    if (!cards.candidates.length) queue = { status: 'no-eligible-candidate' };
     else {
       const target = await targetSnapshot(get, cfg.target);
-      queue = target.prsMayBeTruncated ? { status: 'held', reason: 'Open PR list exceeds the first page' } : await queueOne(dir, target, candidates, review.targetSha);
+      queue = target.prsMayBeTruncated ? { status: 'held', reason: 'Open PR list exceeds the first page' } : await queueOne(dir, target, cards.candidates, review.targetSha);
     }
   }
   if (queue.status !== 'busy' && queue.status !== 'held') {
@@ -204,5 +210,5 @@ export async function execute(command, flags, dependencies = {}) {
       await createOnce(reviewFile(dir, cfg.target, id), { evidenceId: id, candidates: candidates.filter(c => c.evidenceId === id) });
     }
   }
-  return { status: 'reviewed', candidates, queue };
+  return { status: 'reviewed', candidates, inbox: { offered: cards.offered, suppressed: cards.suppressed }, queue };
 }

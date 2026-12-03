@@ -71,6 +71,31 @@ test('an opted-in release returns evidence and a ranked local job, never a dupli
   assert(requests.every(url => /^https:\/\/(api\.github\.com|www\.moddb\.com)\//.test(url)));
 }));
 
+test('inbox keeps human feedback across renamed recommendations without remote writes', async () => scenario(async ({ call, root, requests, state }) => {
+  const [before] = (await call('scan')).evidence;
+  const input = join(root, 'review.json');
+  await writeFile(input, JSON.stringify({ candidates: [candidate(before)] }));
+  assert.deepEqual((await call('review', { input })).inbox.offered, ['keyboard-settings']);
+  const observed = requests.length;
+  assert.equal((await call('decide', { feature: 'keyboard-settings', decision: 'dismiss', reason: 'Already in the new title menu.' })).scope, 'local-only');
+  assert.equal((await call('inbox')).cards.length, 0);
+  assert.equal(requests.length, observed);
+  state.release = { ...release, body: `${release.body} Updated focus cues.` };
+  const [after] = (await call('scan')).evidence;
+  assert.notEqual(after.id, before.id);
+  await writeFile(input, JSON.stringify({ candidates: [{ ...candidate(after, 'accessible-settings'), title: 'Add keyboard support', aliases: ['keyboard-settings'] }] }));
+  const hidden = await call('review', { input, queue: true });
+  assert.equal(hidden.queue.status, 'no-eligible-candidate');
+  assert.equal(hidden.inbox.suppressed[0].reason, 'Already in the new title menu.');
+  assert.equal((await call('inbox', { all: true })).cards[0].signals.length, 2);
+  await call('decide', { feature: 'accessible-settings', decision: 'build-next', reason: 'Revisit just the keyboard route.' });
+  const visible = await call('inbox');
+  assert.equal(visible.cards[0].feature, 'keyboard-settings');
+  assert.equal(visible.cards[0].choice.decision, 'build-next');
+  assert.equal((await call('review', { input })).queue.status, 'not-requested');
+  await assert.rejects(readdir(join(root, '.patch-lookout', 'jobs')), { code: 'ENOENT' });
+}));
+
 test('only an opted-in published event triggers a fetch and event-body text is not evidence', async () => scenario(async ({ call, root, requests, state }) => {
   const input = join(root, 'event.json');
   const wake = async (repository, action = 'published') => {

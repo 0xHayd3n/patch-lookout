@@ -5,6 +5,7 @@ import { githubForge } from './forge.mjs';
 import { clean } from './sources.mjs';
 import { checkedClone, checkTree, matchingProbe, trustedCommand, verifyFix } from './checks.mjs';
 import { deferralPath, load, parked, save } from './state.mjs';
+import { inboxChoices, veto } from './inbox.mjs';
 
 const id = /^[a-f0-9]{64}$/;
 const sha = /^[a-f0-9]{40}$/;
@@ -102,7 +103,9 @@ async function verified(ctx, job, head) {
 }
 
 async function next(ctx) {
-  const jobs = await jobsIn(ctx);
+  const choices = await inboxChoices(ctx.dir, ctx.target);
+  const choice = job => choices.get(job.proposal.feature);
+  const jobs = (await jobsIn(ctx)).sort((a, b) => Number(choice(b)?.decision === 'build-next') - Number(choice(a)?.decision === 'build-next'));
   const open = ctx.forge.open(ctx.target.ref);
   if (!Array.isArray(open) || open.length >= 100) return { status: 'held', reason: 'Cannot verify the complete open PR list' };
   const scoped = open.filter(pr => same(pr.head?.repo?.full_name, ctx.target.repository) && managed(pr));
@@ -112,7 +115,7 @@ async function next(ctx) {
     const pr = scoped[0];
     const job = jobs.find(j => branchFor(j) === pr.head.ref);
     if (!job || !owns(ctx, pr, job, login) || !pr.draft || !await verified(ctx, job, pr.head.sha)) return { status: 'held', reason: 'Existing Patch Lookout PR is not a draft owned at a verified head; human review needed', pr: pr.html_url };
-    return { status: 'active', job, pr, backlog: jobs.filter(row => row.id !== job.id).map(row => row.proposal.feature), reason: 'Only changes serving this draft’s goal may update it' };
+    return { status: 'active', job, pr, blockedByChoice: veto(choice(job)), backlog: jobs.filter(row => row.id !== job.id && !veto(choice(row))).map(row => row.proposal.feature), reason: 'Only changes serving this draft’s goal may update it' };
   }
   const waiting = { recheck: [], parked: [] };
   let base;
@@ -122,6 +125,7 @@ async function next(ctx) {
     if (history.some(pr => pr.merged_at)) continue;
     // API results can lag. Never move on while an unmerged PR exists.
     if (history.length) return { status: 'held', reason: 'A previous draft was not merged; keep the lane stopped for the owner', pr: history[0].html_url };
+    if (veto(choice(job))) continue;
     const deferred = await parked(ctx.dir, job.id, job.proposal.evidenceId);
     if (deferred) { waiting.parked.push({ job, planId: deferred.planId, report: deferred.report, cleanup: deferred.cleanup }); continue; }
     base ??= remotePins(ctx, branchFor(job)).base;
@@ -157,6 +161,7 @@ async function evidenceAt(ctx, sources, evidenceId, job, current) {
 async function prepare(ctx, sources, flags) {
   const selected = await next(ctx);
   if (!['next', 'active'].includes(selected.status)) return selected;
+  if (selected.blockedByChoice) return { status: 'held', reason: 'Inbox decision pauses edits to this draft' };
   const { job, pr } = selected;
   const branch = branchFor(job);
   if (pr && !flags.input) return { status: 'held', pr: pr.html_url, reason: 'Provide a related-evidence review via --input to update this draft' };
@@ -293,7 +298,7 @@ async function runGates(ctx, candidate, proof = []) {
 }
 
 function canShip(selected, plan, remote, candidate, proof) {
-  if (remote.base !== plan.pins.base || selected.job?.id !== plan.job.id) return false;
+  if (selected.blockedByChoice || remote.base !== plan.pins.base || selected.job?.id !== plan.job.id) return false;
   if (remote.head !== plan.pins.head && !(remote.head === candidate && proof)) return false;
   if (plan.prNumber) return selected.status === 'active' && selected.pr.number === plan.prNumber && selected.pr.head.sha === remote.head;
   return (selected.status === 'next' && !selected.pr) || (selected.status === 'active' && selected.pr.head.sha === candidate && proof);
