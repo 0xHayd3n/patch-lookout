@@ -121,9 +121,9 @@ export async function verifyFix(ctx, evidence, before, candidate) {
   const { exit, signature } = evidence.localCheck;
   const baseline = await probeAt(ctx, before, probe);
   const reproduced = baseline.status === 'failed' && baseline.exit === exit && hash(baseline.detail) === signature;
-  const result = [{ group: 'reproduction', name: `${probe.title} fails on starting commit`, code: reproduced ? 0 : null }];
+  const result = [{ group: 'reproduction', name: `${probe.title} fails on starting commit`, code: reproduced ? 0 : null, ...(!reproduced ? { output: baseline.error || baseline.detail || `Probe ${baseline.status}` } : {}) }];
   if (!reproduced) return { passed: false, result };
   const proposed = await probeAt(ctx, candidate, probe);
-  result.push({ group: 'regression', name: `${probe.title} passes on candidate`, code: proposed.status === 'passed' ? 0 : null });
+  result.push({ group: 'regression', name: `${probe.title} passes on candidate`, code: proposed.status === 'passed' ? 0 : null, ...(proposed.status !== 'passed' ? { output: proposed.error || proposed.detail || `Probe ${proposed.status}` } : {}) });
   return { passed: proposed.status === 'passed', result };
 }

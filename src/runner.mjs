@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, realpath, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { githubForge } from './forge.mjs';
 import { clean } from './sources.mjs';
 import { checkedClone, checkTree, matchingProbe, trustedCommand, verifyFix } from './checks.mjs';
+import { deferralPath, load, parked, save } from './state.mjs';
 
 const id = /^[a-f0-9]{64}$/;
 const sha = /^[a-f0-9]{40}$/;
@@ -23,14 +24,35 @@ const refFor = name => `refs/heads/${name}`;
 const keyFor = target => `${target.repository.toLowerCase()}:${target.ref}`;
 const same = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
 
-async function load(file) {
-  try { return JSON.parse(await readFile(file, 'utf8')); }
-  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+const planPath = (ctx, planId) => join(ctx.dir, 'plans', `${planId}.json`);
+const treePath = (ctx, planId) => join(ctx.dir, 'worktrees', planId);
+const parkedResult = (row, extra = {}) => ({ status: 'parked', reason: 'Both candidate attempts failed', report: row.report, patch: row.patch, cleanup: row.cleanup, ...extra });
+
+async function lockDelivery(ctx, fn) {
+  const file = join(ctx.dir, 'delivery.lock');
+  let lock;
+  try { lock = await open(file, 'wx'); }
+  catch (error) { if (error.code === 'EEXIST') return { status: 'busy', reason: 'Another plan operation is underway' }; throw error; }
+  try { return await fn(); }
+  finally { await lock.close(); await rm(file); }
 }
-async function save(file, value) {
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  try { await writeFile(tmp, JSON.stringify(value, null, 2) + '\n', { flag: 'wx' }); await rename(tmp, file); }
-  finally { await rm(tmp, { force: true }); }
+
+async function readPlan(ctx, planId) {
+  if (!uuid.test(planId ?? '')) throw new Error('--plan must be a prepare plan id');
+  const plan = await load(planPath(ctx, planId));
+  if (!plan || plan.planId !== planId || plan.targetKey !== keyFor(ctx.target) || !id.test(plan.job?.id) || !id.test(plan.evidence?.id) || plan.branch !== branchFor(plan.job) || plan.workspace !== treePath(ctx, planId)) throw new Error('No matching owned plan in this destination state');
+  return plan;
+}
+
+async function pendingPlan(ctx, job, evidence) {
+  const plans = join(ctx.dir, 'plans');
+  await mkdir(plans, { recursive: true });
+  for (const f of await readdir(plans)) {
+    if (!/^[a-f0-9-]{36}\.json$/.test(f)) continue;
+    const plan = await load(join(plans, f));
+    if (plan?.job?.id === job.id && plan.evidence?.id === evidence.id && !plan.complete && !plan.archive) return readPlan(ctx, f.slice(0, -5));
+  }
+  return null;
 }
 
 function gateList(list, name) {
@@ -61,7 +83,7 @@ async function jobsIn(ctx) {
   for (const name of await readdir(dir)) {
     if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
     const job = await load(join(dir, name));
-    if (job?.id === name.slice(0, -5) && job.targetKey === keyFor(ctx.target) && job.state === 'queued-local') jobs.push(job);
+    if (job?.id === name.slice(0, -5) && job.targetKey === keyFor(ctx.target) && job.state === 'queued-local' && job.recheck?.decision !== 'skip') jobs.push(job);
   }
   return jobs.sort((a, b) => (a.queuedAt ?? '').localeCompare(b.queuedAt ?? '') || a.id.localeCompare(b.id));
 }
@@ -90,17 +112,25 @@ async function next(ctx) {
     const pr = scoped[0];
     const job = jobs.find(j => branchFor(j) === pr.head.ref);
     if (!job || !owns(ctx, pr, job, login) || !pr.draft || !await verified(ctx, job, pr.head.sha)) return { status: 'held', reason: 'Existing Patch Lookout PR is not a draft owned at a verified head; human review needed', pr: pr.html_url };
-    return { status: 'active', job, pr, reason: 'Only changes serving this draft’s goal may update it' };
+    return { status: 'active', job, pr, backlog: jobs.filter(row => row.id !== job.id).map(row => row.proposal.feature), reason: 'Only changes serving this draft’s goal may update it' };
   }
+  const waiting = { recheck: [], parked: [] };
+  let base;
   for (const job of jobs) {
     const history = ctx.forge.history(ctx.target.ref, branchFor(job));
     if (history.some(pr => !owns(ctx, pr, job, login))) return { status: 'held', reason: 'Reserved branch has an unrecognized PR' };
     if (history.some(pr => pr.merged_at)) continue;
     // API results can lag. Never move on while an unmerged PR exists.
     if (history.length) return { status: 'held', reason: 'A previous draft was not merged; keep the lane stopped for the owner', pr: history[0].html_url };
-    return { status: 'next', job };
+    const deferred = await parked(ctx.dir, job.id, job.proposal.evidenceId);
+    if (deferred) { waiting.parked.push({ job, planId: deferred.planId, report: deferred.report, cleanup: deferred.cleanup }); continue; }
+    base ??= remotePins(ctx, branchFor(job)).base;
+    if ((job.recheck?.sha ?? job.target.sha) !== base) { waiting.recheck.push(job); continue; }
+    if (job.recheck?.decision === 'hold') continue;
+    return { status: 'next', job: { ...job, proposal: job.recheck?.proposal ?? job.proposal }, ...waiting };
   }
-  return { status: 'empty' };
+  if (waiting.recheck.length) return { status: 'recheck', targetSha: base, ...waiting, reason: 'Re-rank waiting jobs against the current target before preparing work' };
+  return waiting.parked.length ? { status: 'parked', ...waiting } : { status: 'empty' };
 }
 
 function remotePins(ctx, branch) {
@@ -140,15 +170,113 @@ async function prepare(ctx, sources, flags) {
     if (typeof update.citation !== 'string' || clean(update.citation).length < 8 || !clean(notes).includes(clean(update.citation))) throw new Error('Update citation must match captured evidence');
     evidence.reason = clean(update.reason);
   }
+  const deferred = await parked(ctx.dir, job.id, evidence.id);
+  if (deferred) return parkedResult(deferred);
+  if (!pr && (job.recheck?.sha ?? job.target.sha) !== pins.base) return { status: 'recheck', targetSha: pins.base, recheck: [job], reason: 'Target advanced after the backlog review' };
+  const pending = await pendingPlan(ctx, job, evidence);
+  if (pending) {
+    if (pending.attempts?.length === 2) return archiveFailure(ctx, pending);
+    if (pending.pins.base !== pins.base || pending.pins.head !== pins.head) return { status: 'held', planId: pending.planId, reason: 'Existing worktree has stale pins; inspect it rather than create a duplicate' };
+    if (!await present(pending.workspace)) return { status: 'held', planId: pending.planId, reason: 'The original worktree is missing; inspect plan state' };
+    return prepared(pending, pr);
+  }
   ctx.remote(['fetch', '--no-tags', 'origin', refFor(ctx.target.ref), ...(pins.head ? [refFor(branch)] : [])]);
   const planId = randomUUID();
-  const workspace = join(ctx.dir, 'worktrees', planId);
+  const workspace = treePath(ctx, planId);
   await mkdir(join(ctx.dir, 'worktrees'), { recursive: true });
-  await mkdir(join(ctx.dir, 'plans'), { recursive: true });
   ctx.g(['worktree', 'add', '--detach', workspace, pins.head ?? pins.base]);
   const plan = { planId, workspace, targetKey: keyFor(ctx.target), branch, job, pins, evidence, prNumber: pr?.number ?? null };
-  await save(join(ctx.dir, 'plans', `${planId}.json`), plan);
-  return { status: 'prepared', planId, workspace, targetSha: pins.base, startingSha: pins.head ?? pins.base, proposal: job.proposal, evidence, pr: pr?.html_url ?? null };
+  await save(planPath(ctx, planId), plan);
+  return prepared(plan, pr);
+}
+
+function prepared(plan, pr) {
+  return { status: 'prepared', planId: plan.planId, workspace: plan.workspace, targetSha: plan.pins.base, startingSha: plan.pins.head ?? plan.pins.base, proposal: plan.job.proposal, evidence: plan.evidence, pr: pr?.html_url ?? null, ...(plan.attempts?.length ? { retryRemaining: 1, failure: plan.attempts[0] } : {}) };
+}
+
+async function present(path) {
+  try { return await lstat(path); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+
+async function ownedTree(ctx, plan) {
+  const stat = await present(plan.workspace);
+  if (!stat) return false;
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Not an owned worktree directory');
+  const place = await realpath(plan.workspace);
+  if (place !== join(await realpath(join(ctx.dir, 'worktrees')), plan.planId)) throw new Error('Worktree path escaped the plan directory');
+  const root = await realpath(ctx.g(['rev-parse', '--show-toplevel'], place));
+  const common = args => realpath(ctx.g(['rev-parse', '--path-format=absolute', '--git-common-dir'], args));
+  if (place !== root || await common(ctx.cwd) !== await common(place) || !ctx.g(['worktree', 'list', '--porcelain']).split(/\r?\n/).some(line => line === `worktree ${place.replaceAll('\\', '/')}`)) throw new Error('Worktree registration or ownership could not be verified');
+  return true;
+}
+
+async function cleanArchived(ctx, plan) {
+  if (plan.archive.cleanup !== 'removed') {
+    try {
+      const report = await load(plan.archive.report);
+      if (report?.planId !== plan.planId || report.attempts?.length !== 2 || !(await present(plan.archive.patch))?.isFile()) throw new Error('Failure archive is incomplete; keep the worktree');
+      if (await ownedTree(ctx, plan)) {
+        if (ctx.g(['rev-parse', 'HEAD'], plan.workspace) !== plan.attempts.at(-1).candidate || ctx.g(['status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching'], plan.workspace)) throw new Error('Worktree contents changed; keep it for inspection');
+        ctx.g(['worktree', 'remove', '--', plan.workspace]);
+      }
+      plan.archive.cleanup = 'removed';
+      delete plan.archive.cleanupReason;
+    } catch (error) {
+      plan.archive.cleanup = 'retained';
+      plan.archive.cleanupReason = error.message;
+    }
+    await save(planPath(ctx, plan.planId), plan);
+    const file = deferralPath(ctx.dir, plan.job.id, plan.evidence.id);
+    const deferred = await load(file);
+    if (deferred?.planId === plan.planId && !deferred.resumedAt) await save(file, { ...deferred, ...plan.archive });
+  }
+  return parkedResult(plan.archive, { planId: plan.planId, ...(plan.archive.cleanupReason ? { cleanupReason: plan.archive.cleanupReason, workspace: plan.workspace } : {}) });
+}
+
+async function archiveFailure(ctx, plan) {
+  const dir = join(ctx.dir, 'failures', plan.planId);
+  const report = join(dir, 'report.json'), patch = join(dir, 'candidate.patch');
+  const file = deferralPath(ctx.dir, plan.job.id, plan.evidence.id);
+  if (!plan.archive) {
+    const last = plan.attempts.at(-1);
+    if (!await ownedTree(ctx, plan) || ctx.g(['rev-parse', 'HEAD'], plan.workspace) !== last.candidate) return { status: 'held', reason: 'Cannot archive the verified failed candidate; worktree retained', workspace: plan.workspace };
+    const base = plan.pins.head ?? plan.pins.base;
+    await mkdir(dir, { recursive: true });
+    await mkdir(join(ctx.dir, 'deferrals'), { recursive: true });
+    if (!await present(report)) {
+      const tmp = `${patch}.${randomUUID()}.tmp`;
+      try {
+        ctx.g(['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--binary', '--full-index', `--output=${tmp}`, base, last.candidate, '--'], plan.workspace);
+        await rename(tmp, patch);
+      } finally { await rm(tmp, { force: true }); }
+      await save(report, { planId: plan.planId, jobId: plan.job.id, evidence: plan.evidence, target: ctx.target, base, attempts: plan.attempts });
+    }
+    if (!await present(patch)) return { status: 'held', reason: 'Failure patch is missing; worktree retained', workspace: plan.workspace };
+    plan.archive = { report, patch, cleanup: 'pending' };
+    await save(file, { planId: plan.planId, ...plan.archive });
+    await save(planPath(ctx, plan.planId), plan);
+  }
+  return cleanArchived(ctx, plan);
+}
+
+async function failed(ctx, plan, head, tree, checks) {
+  const attempt = { candidate: head, tree, checks };
+  plan.attempts = [...(plan.attempts ?? []), attempt];
+  await save(planPath(ctx, plan.planId), plan);
+  if (plan.attempts.length === 2) return archiveFailure(ctx, plan);
+  return { status: 'checks-failed', planId: plan.planId, candidate: head, checks, retryRemaining: 1, workspace: plan.workspace };
+}
+
+async function resume(ctx, flags) {
+  const plan = await readPlan(ctx, flags.plan);
+  const file = deferralPath(ctx.dir, plan.job.id, plan.evidence.id);
+  const deferred = await parked(ctx.dir, plan.job.id, plan.evidence.id);
+  if (!deferred || deferred.planId !== plan.planId || !plan.archive) return { status: 'held', reason: 'This plan does not have an active parked candidate' };
+  const result = await cleanArchived(ctx, plan);
+  if (result.cleanup !== 'removed') return result;
+  await save(file, { ...deferred, ...plan.archive, resumedAt: new Date().toISOString() });
+  return { status: 'resumed', planId: plan.planId, reason: 'The archived work remains available; rerank if the target has changed' };
 }
 
 async function runGates(ctx, candidate, proof = []) {
@@ -156,7 +284,8 @@ async function runGates(ctx, candidate, proof = []) {
     const result = [...proof];
     for (const [group, checks] of ctx.gates) for (const check of checks) {
       const r = runCheck(check);
-      result.push({ group, name: check.name, code: r.code, ...(r.error ? { error: r.error } : {}) });
+      const output = r.code !== 0 || r.error ? `${r.stdout}\n${r.stderr}`.trim().slice(-2000) : '';
+      result.push({ group, name: check.name, code: r.code, ...(r.error ? { error: r.error } : {}), ...(output ? { output } : {}) });
       if (r.code !== 0 || r.error) return { passed: false, result };
     }
     return { passed: true, result };
@@ -175,18 +304,18 @@ function receipt(plan, head, check) {
 }
 
 async function deliver(ctx, flags) {
-  if (!uuid.test(flags.plan ?? '')) throw new Error('--plan must be a prepare plan id');
-  const plan = await load(join(ctx.dir, 'plans', `${flags.plan}.json`));
-  if (!plan || plan.targetKey !== keyFor(ctx.target) || !id.test(plan.job.id) || plan.branch !== branchFor(plan.job)) throw new Error('No matching plan in this destination state');
+  const plan = await readPlan(ctx, flags.plan);
+  if (plan.attempts?.length === 2) return archiveFailure(ctx, plan);
   const targetRef = refFor(plan.branch);
   const replay = () => next(ctx);
-  let lock;
-  const lockFile = join(ctx.dir, 'delivery.lock');
-  try { lock = await open(lockFile, 'wx'); }
-  catch (error) { if (error.code === 'EEXIST') return { status: 'busy', reason: 'Another delivery is underway' }; throw error; }
-  try {
+  {
+    if (!await ownedTree(ctx, plan)) throw new Error('Owned candidate worktree is missing');
     const head = ctx.g(['rev-parse', 'HEAD'], plan.workspace);
     if (!sha.test(head) || ctx.g(['status', '--porcelain=v1', '--untracked-files=normal'], plan.workspace)) throw new Error('Commit the worktree changes before delivery');
+    const tree = ctx.g(['rev-parse', 'HEAD^{tree}'], plan.workspace);
+    const priorAttempt = plan.attempts?.find(row => row.tree === tree);
+    if (priorAttempt) return { status: 'checks-failed', planId: plan.planId, candidate: head, checks: priorAttempt.checks, retryRemaining: 1, workspace: plan.workspace, cached: true };
+    if (plan.complete && plan.complete !== head) return { status: 'held', reason: 'Completed plan is immutable; prepare a new plan with new evidence' };
     if (head === (plan.pins.head ?? plan.pins.base) || !ctx.g(['diff', '--name-only', plan.pins.head ?? plan.pins.base, head], plan.workspace)) return { status: 'held', reason: 'Candidate contains no change' };
     const changed = ctx.g(['diff', '--name-only', '--no-renames', '-z', plan.pins.base, head], plan.workspace).split('\0').filter(Boolean);
     const forbidden = changed.filter(p => /(^|\/)(?:\.git[^/]*|AGENTS\.md|SKILL\.md)(?:\/|$)/i.test(p) || !ctx.paths.some(allowed => allowed.endsWith('/') ? p.startsWith(allowed) : p === allowed));
@@ -215,10 +344,10 @@ async function deliver(ctx, flags) {
         // Fixes must reproduce on the actual starting tree. Later updates must preserve them.
         const reproduced = await verifyFix(ctx, e, before, head);
         localProof.push(...reproduced.result);
-        if (!reproduced.passed) return { status: 'checks-failed', candidate: head, checks: localProof };
+        if (!reproduced.passed) return failed(ctx, plan, head, tree, localProof);
       }
       const checked = await runGates(ctx, head, localProof);
-      if (!checked.passed) return { status: 'checks-failed', candidate: head, checks: checked.result };
+      if (!checked.passed) return failed(ctx, plan, head, tree, checked.result);
       journal = { planId: plan.planId, jobId: plan.job.id, targetKey: plan.targetKey, base: plan.pins.base, checks: checked.result, evidenceIds: [...new Set([...(previous?.evidenceIds ?? []), plan.evidence.id])], localBaselines: Object.fromEntries(localEvidence) };
       await mkdir(join(ctx.dir, 'proofs'), { recursive: true });
       await save(proofPath(ctx, head), journal);
@@ -236,11 +365,13 @@ async function deliver(ctx, flags) {
     if (!selected.pr) {
       const pr = ctx.forge.create({ title: plain(plan.job.proposal.title), head: plan.branch, base: ctx.target.ref, draft: true, body: `${jobMarker(plan.job)}\n\n${plain(plan.job.proposal.reason)}\n\nAcceptance: ${plain(plan.job.proposal.acceptance)}\n\n${note}` });
       if (!pr.draft || !owns(ctx, pr, plan.job, ctx.forge.viewer())) throw new Error('GitHub did not confirm the expected draft ownership');
+      await save(planPath(ctx, plan.planId), { ...plan, complete: head });
       return { status: 'opened', pr: pr.html_url, number: pr.number, candidate: head, checks: journal.checks };
     }
     if (!String(selected.pr.body).includes(checkMarker(head))) ctx.forge.receipt(selected.pr.number, checkMarker(head), note);
+    if (!plan.complete) await save(planPath(ctx, plan.planId), { ...plan, complete: head });
     return { status: needsPush ? 'updated' : 'already-published', pr: selected.pr.html_url, number: selected.pr.number, candidate: head, checks: journal.checks };
-  } finally { await lock.close(); await rm(lockFile); }
+  }
 }
 
 export async function run(command, target, execution, dir, sources, flags, deps = {}, sweep) {
@@ -250,7 +381,8 @@ export async function run(command, target, execution, dir, sources, flags, deps 
     const p = await next(ctx);
     return { ...p, ...(p.pr?.number ? { pr: { number: p.pr.number, url: p.pr.html_url, head: p.pr.head.sha } } : {}) };
   }
-  if (command === 'prepare') return prepare(ctx, sources, flags);
-  if (command === 'deliver') return deliver(ctx, flags);
+  if (command === 'prepare') return lockDelivery(ctx, () => prepare(ctx, sources, flags));
+  if (command === 'deliver') return lockDelivery(ctx, () => deliver(ctx, flags));
+  if (command === 'resume') return lockDelivery(ctx, () => resume(ctx, flags));
   throw new Error('Unknown runner command');
 }

@@ -4,6 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { clean, githubChanges, moddbChanges, publicGet, targetSnapshot } from './sources.mjs';
 import { run } from './runner.mjs';
 import { configureSweep, matchingProbe, sweepChecks } from './checks.mjs';
+import { parked, save } from './state.mjs';
 
 const repoName = /^[\w.-]{1,100}\/[\w.-]{1,100}$/;
 const refName = /^[a-zA-Z0-9._/-]{1,180}$/;
@@ -93,8 +94,7 @@ function required(value, field, limit = 2000) {
   if (typeof value !== 'string' || !value.trim() || value.length > limit) throw new Error(`Missing or too long: ${field}`);
   return value.trim();
 }
-async function reviewed(dir, cfg, input) {
-  const { candidates } = await json(input);
+async function reviewed(dir, cfg, { candidates }) {
   if (!Array.isArray(candidates) || candidates.length > 25) throw new Error('Expected ranked candidates (0–25)');
   const allowed = new Set(cfg.sources.map(sourceIdentity));
   const ranked = [];
@@ -120,7 +120,7 @@ async function reviewed(dir, cfg, input) {
   return ranked;
 }
 
-async function queueOne(dir, target, proposal) {
+async function queueOne(dir, target, candidates, reviewedSha) {
   const jobs = join(dir, 'jobs');
   const lockPath = join(dir, 'queue.lock');
   await mkdir(jobs, { recursive: true });
@@ -128,24 +128,48 @@ async function queueOne(dir, target, proposal) {
   try { lock = await open(lockPath, 'wx'); }
   catch (error) { if (error.code === 'EEXIST') return { status: 'busy', message: 'Queue is locked; retry without changing the review.' }; throw error; }
   try {
-    const targetKey = keyFor(target);
+    const targetKey = keyFor(target), rows = [];
+    const reviewedAt = new Date().toISOString();
+    const proposal = candidates.find(row => row.decision === 'draft');
+    if (reviewedSha != null && reviewedSha !== target.sha) return { status: 'held', reason: 'Target changed since the supplied review', targetSha: target.sha };
     for (const f of await readdir(jobs)) {
       if (!/^[a-f0-9]{64}\.json$/.test(f)) continue;
-      const job = await json(join(jobs, f));
-      if (job.targetKey === targetKey && (job.proposal.evidenceId === proposal.evidenceId || job.proposal.feature === proposal.feature)) {
-        return { status: 'already-queued', file: join(jobs, f) };
+      const file = join(jobs, f), job = await json(file);
+      if (job.targetKey !== targetKey) continue;
+      const judgment = candidates.find(row => row.feature === job.proposal.feature && row.evidenceId === job.proposal.evidenceId);
+      if (judgment && (job.recheck?.sha ?? job.target.sha) !== target.sha && reviewedSha !== target.sha) return { status: 'held', reason: 'Re-rank the backlog and include targetSha for the current target', targetSha: target.sha };
+      rows.push({ file, job, judgment });
+    }
+    for (const { file, job, judgment } of rows) {
+      if (judgment && judgment.decision !== 'draft') {
+        job.recheck = { sha: target.sha, decision: judgment.decision, reason: judgment.reason, at: reviewedAt };
+        await save(file, job);
       }
+    }
+    if (!proposal) return { status: 'no-eligible-candidate' };
+    for (const { file, job } of rows) {
+      if (job.proposal.evidenceId === proposal.evidenceId) {
+        if (await parked(dir, job.id, proposal.evidenceId)) return { status: 'parked', file };
+        if (job.proposal.feature === proposal.feature && (job.target.sha !== target.sha || job.recheck?.decision === 'hold' || job.recheck?.decision === 'skip')) {
+          job.recheck = { sha: target.sha, decision: 'draft', proposal, at: reviewedAt };
+          job.target = target;
+          await save(file, job);
+          return { status: 'refreshed', file };
+        }
+        return { status: 'already-queued', file };
+      }
+      if (job.proposal.feature === proposal.feature && job.recheck?.decision !== 'skip' && !await parked(dir, job.id, job.proposal.evidenceId)) return { status: 'already-queued', file };
     }
     const id = digest([targetKey, proposal.evidenceId]);
     const file = join(jobs, `${id}.json`);
-    const created = await createOnce(file, { id, state: 'queued-local', queuedAt: new Date().toISOString(), targetKey, target, proposal });
+    const created = await createOnce(file, { id, state: 'queued-local', queuedAt: reviewedAt, targetKey, target, proposal });
     return { status: created ? 'queued' : 'already-queued', file };
   } finally { await lock.close(); await rm(lockPath); }
 }
 
 export async function execute(command, flags, dependencies = {}) {
   const { get = publicGet } = dependencies;
-  const runner = ['plan', 'prepare', 'deliver'].includes(command);
+  const runner = ['plan', 'prepare', 'deliver', 'resume'].includes(command);
   if (!runner && !['scan', 'sweep', 'event', 'review'].includes(command)) throw new Error('Unknown command (see --help)');
   if (!flags.config) throw new Error('--config is required');
   if (flags.queue && command !== 'review') throw new Error('--queue is only for review');
@@ -165,14 +189,14 @@ export async function execute(command, flags, dependencies = {}) {
     const event = eventWake(await json(flags.input));
     return event ? scan(cfg, dir, get, event) : { status: 'ignored', reason: 'Not a published or edited release event', evidence: [] };
   }
-  const candidates = await reviewed(dir, cfg, flags.input);
-  const proposal = candidates.find(c => c.decision === 'draft');
+  const review = await json(flags.input);
+  const candidates = await reviewed(dir, cfg, review);
   let queue = { status: 'not-requested' };
   if (flags.queue) {
-    if (!proposal) queue = { status: 'no-eligible-candidate' };
+    if (!candidates.length) queue = { status: 'no-eligible-candidate' };
     else {
       const target = await targetSnapshot(get, cfg.target);
-      queue = target.prsMayBeTruncated ? { status: 'held', reason: 'Open PR list exceeds the first page' } : await queueOne(dir, target, proposal);
+      queue = target.prsMayBeTruncated ? { status: 'held', reason: 'Open PR list exceeds the first page' } : await queueOne(dir, target, candidates, review.targetSha);
     }
   }
   if (queue.status !== 'busy' && queue.status !== 'held') {

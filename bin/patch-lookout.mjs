@@ -9,6 +9,7 @@ patch-lookout review  --config <file> --input <ranked review> [--queue]
 patch-lookout plan    --config <file>
 patch-lookout prepare --config <file> [--input <related-evidence.json>]
 patch-lookout deliver --config <file> --plan <plan id>
+patch-lookout resume  --config <file> --plan <parked plan id>
 
 Scan, sweep, event, and review never write to GitHub. Only deliver can push a tested
 commit or write to a draft, and only for an explicitly enabled destination.

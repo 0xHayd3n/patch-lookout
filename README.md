@@ -13,14 +13,18 @@ flowchart TD
     R --> D{One draft already open?}
     D -->|No| E[Pick the next eligible job]
     D -->|Yes, same goal| E2[Prepare an update to that draft]
-    D -->|Yes, unrelated| W[Keep idea in backlog]
+    D -->|Yes, unrelated| W[Keep idea in backlog; no branch]
+    W -->|Merge or new evidence| R
     E --> F[Build in a separate worktree]
     E2 --> F
     F --> G{Required checks pass?}
     V[For a local bug: reproduce on the starting commit and pass on the candidate] -.-> G
     G -->|Yes| H[Open or update the same draft]
-    G -->|No| I[Report failure; leave branch untouched]
-    H -->|Human merges| J[Next wake-up]
+    G -->|First failure| I[Repair once in the same worktree]
+    I --> G
+    G -->|Second failure| P[Archive the patch and checks; clean the owned worktree]
+    P -->|New evidence or owner resumes| R
+    H -->|Human merges| R
 ```
 
 ## Install
@@ -28,16 +32,16 @@ flowchart TD
 For Pi-compatible agents (including T3's Pi runtime), install the pinned Git package and reload the agent session:
 
 ```sh
-pi install git:github.com/0xHayd3n/patch-lookout@v0.4.0
+pi install git:github.com/0xHayd3n/patch-lookout@v0.5.0
 ```
 
 In chat, say **“Enable Patch Lookout for this repo”** or invoke `/skill:patch-lookout`. For other agents, clone this repo, use the skill under [`skills/patch-lookout`](skills/patch-lookout/SKILL.md), or call `node bin/patch-lookout.mjs` from the checkout. Node 22+ is required; Git and authenticated GitHub CLI are also required for draft delivery. There is no hosted backend or npm registry install.
 
 Bite-size workflows: [triage](skills/patch-lookout/references/triage.md), [reproduce and verify](skills/patch-lookout/references/reproduce-verify.md), [PR handoff](skills/patch-lookout/references/pr-handoff.md).
 
-## Upgrading to v0.4
+## Upgrading
 
-Use the command and skill names shown above. Keep your target and sources configuration, update scheduled command paths, and start with the new `.patch-lookout/` state directory. Finish any in-flight draft with the version that opened it before switching a write-enabled runner. The new runner holds the lane if it finds an older managed draft; it will not rename or replace that draft. Review any pending queue entries against the new baseline before adding them back.
+From v0.4, keep your configuration, `.patch-lookout/` state and existing drafts. A waiting candidate reviewed on an older target commit must be re-ranked before `prepare`. If you are upgrading from before v0.4, use the command paths above and start with `.patch-lookout/`; finish any in-flight draft with the version that opened it. The runner holds the lane if it finds an older managed draft; it will not rename or replace that draft.
 
 ## Read-only by default
 
@@ -114,12 +118,22 @@ patch-lookout prepare --config /path/to/scout.json
 patch-lookout deliver --config /path/to/scout.json --plan <plan-id>
 ```
 
-`deliver` checks the candidate's scope, tests its committed tree in a separate worktree, and rechecks the target/PR pins before pushing. A failed check cannot publish. Existing drafts must still be owned, draft and at a previously checked head. For new evidence that serves the same goal, run `prepare --input <related.json>` with the active `feature`, new `evidenceId`, exact `citation`, and a `reason` for updating the same PR. A passing update fast-forwards its branch and posts the checks for that commit. Unrelated findings stay queued. The runner never merges or marks a draft ready. A human merge advances the lane at the next wake-up; closing without merging holds it for review.
+`deliver` checks the candidate's scope, tests its committed tree in a separate worktree, and rechecks the target/PR pins before pushing. A failed check cannot publish. Existing drafts must still be owned, draft and at a previously checked head. For new evidence that serves the same goal, run `prepare --input <related.json>` with the active `feature`, new `evidenceId`, exact `citation`, and a `reason` for updating the same PR. A passing update fast-forwards its branch and posts the checks for that commit. The runner never merges or marks a draft ready. A human merge lets the next wake-up check the backlog; closing without merging holds the lane for review.
+
+### Revisit waiting ideas
+
+An unrelated candidate stays in the local backlog; no branch or worktree is created for it. When a merge or target change makes earlier reviews stale, `plan` reports `recheck` and the new `targetSha`. Inspect the waiting ideas against that commit and current open PRs. Submit a ranked review with that SHA in the top-level `targetSha` field and run `review --queue`. It refreshes the selected draft candidate and records any hold/skip decisions for existing jobs. New source evidence can be ranked on any wake-up; a parked candidate does not retry just because a timer fired.
+
+### Repair once, then park safely
+
+On `checks-failed`, make one targeted change in the same candidate worktree, commit it, and deliver the same plan again. Re-delivering identical failed content returns the cached result and does not use the repair. A second failure returns `parked`: `.patch-lookout/failures/<plan-id>/` contains `report.json` with both attempts and `candidate.patch` against the starting commit. The runner then removes only its own clean detached worktree, without force. If ownership, archive integrity, or cleanliness cannot be established, the worktree is retained and the result says why. Neither attempt pushes a failing commit or changes a published draft.
+
+Review genuinely new evidence on a future wake-up, or explicitly make the parked work eligible again with `patch-lookout resume --config <file> --plan <parked-plan-id>`. `resume` is an operator decision, not a scheduled action. The archive is retained; the next plan still needs a current review. If cleanup was retained, inspect the returned workspace before retrying the same archived `deliver` to finish cleanup.
 
 For unattended operation, follow the [T3 runbook](integrations/t3-runbook.md) or bind those steps to your own scheduler/agent. On a transient delivery failure, retry the **same plan**; keep the worktree and state until delivery is confirmed. A stale `delivery.lock` or `queue.lock` should only be removed after verifying no writer is active. Checked worktrees from old plans can be removed with `git worktree remove` on the dedicated clone after they are no longer needed. Orphaned or manually edited branches are held for operator reconciliation, never overwritten. A machine that is offline cannot act on a release.
 
 ## Verification and license
 
-`npm test` covers scan/event evidence, same-URL changes, duplicates, fix sweeps with no watched releases, outside-scope edits, both check gates, remote drift, interrupted delivery, draft updates, and merge progression. The initial GitHub smoke used a private synthetic fixture, not a real production checkout. It exercised both failed gates, a same-draft update, a lost create response, repeat delivery, and next-job promotion after an operator merge. A second private fixture found a settings-reset regression with zero watched sources, blocked a change that left it broken, and opened exactly one draft after the fix passed. These checks do not cover every organization ruleset, webhook provider, or long-running deployment.
+`npm test` covers scan/event evidence, same-URL changes, duplicates, fix sweeps, scope checks, drift, interrupted delivery, and draft updates. Lifecycle fixtures also verify that backlog entries create no worktree, stale reviews must be refreshed after merge, a repair reuses the same worktree, and an exhausted candidate is archived before non-force cleanup. The initial GitHub smoke used a private synthetic fixture, not a real production checkout. It exercised both failed gates, a same-draft update, a lost create response, repeat delivery, and next-job promotion after an operator merge. A second private fixture found a settings-reset regression with zero watched sources, blocked a change that left it broken, and opened exactly one draft after the fix passed. These checks do not cover every organization ruleset, webhook provider, or long-running deployment.
 
 MIT licensed. See [LICENSE](LICENSE).
