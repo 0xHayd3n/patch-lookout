@@ -1,0 +1,11 @@
+{
+  "target": { "repository": "your-org/your-product", "ref": "main" },
+  "sources": [],
+  "fixSweep": {
+    "enabled": true,
+    "checkout": "/absolute/path/to/a/dedicated-origin-matching-clone",
+    "probes": [
+      { "id": "settings-open", "title": "Open Settings from the menu", "argv": ["node", "/trusted/probes/settings-open.mjs"], "failureText": "Settings did not open", "timeoutMs": 120000 }
+    ]
+  }
+}

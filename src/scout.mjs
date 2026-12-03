@@ -3,6 +3,7 @@ import { access, link, mkdir, open, readdir, readFile, rm, writeFile } from 'nod
 import { dirname, join, resolve } from 'node:path';
 import { clean, githubChanges, moddbChanges, publicGet, targetSnapshot } from './sources.mjs';
 import { run } from './runner.mjs';
+import { configureSweep, matchingProbe, sweepChecks } from './checks.mjs';
 
 const repoName = /^[\w.-]{1,100}\/[\w.-]{1,100}$/;
 const refName = /^[a-zA-Z0-9._/-]{1,180}$/;
@@ -27,10 +28,12 @@ function readSource(s) {
 function settings(raw) {
   const t = raw?.target;
   if (!validRepo(t?.repository) || !validRef(t?.ref)) throw new Error('target must specify a GitHub repository and branch ref');
-  if (!Array.isArray(raw.sources) || !raw.sources.length || raw.sources.length > 20) throw new Error('Configure 1–20 opted-in sources');
-  const sources = raw.sources.map(readSource);
+  const sweep = configureSweep(raw.fixSweep);
+  const items = raw.sources ?? [];
+  if (!Array.isArray(items) || items.length > 20 || (!items.length && !sweep)) throw new Error('Configure opted-in sources or enable a fix sweep');
+  const sources = items.map(readSource);
   if (new Set(sources.map(s => s.id)).size !== sources.length) throw new Error('Source ids must be unique');
-  return { target: { repository: t.repository, ref: t.ref }, sources };
+  return { target: { repository: t.repository, ref: t.ref }, sources, sweep };
 }
 const sourceIdentity = source => [source.kind, source.id, source.repository?.toLowerCase() ?? source.url].join(':');
 async function createOnce(file, data) {
@@ -54,9 +57,9 @@ async function exists(path) {
   catch (error) { if (error.code === 'ENOENT') return false; throw error; }
 }
 async function saveEvidence(dir, target, source, item) {
-  const sourceKey = sourceIdentity(source);
-  const id = digest([sourceKey, item.kind, item.item, item.title, item.updatedAt, clean(item.notes), item.kind === 'branch-delta' ? item.url : null]);
-  const packet = { ...item, id, sourceId: source.id, sourceKey };
+  const sourceKey = item.kind === 'local-check' ? `local-check:${item.item}:${keyFor(target)}` : sourceIdentity(source);
+  const id = digest([sourceKey, item.kind, item.item, item.title, item.updatedAt, clean(item.notes), item.kind === 'branch-delta' ? item.url : null, ...(item.localCheck ? [item.localCheck] : [])]);
+  const packet = { ...item, id, sourceId: source?.id ?? item.item, sourceKey };
   return {
     ...packet, isNew: await createOnce(join(dir, 'evidence', `${id}.json`), packet),
     needsReview: !await exists(reviewFile(dir, target, id))
@@ -98,13 +101,14 @@ async function reviewed(dir, cfg, input) {
   for (const c of candidates) {
     if (typeof c?.evidenceId !== 'string' || !idPattern.test(c.evidenceId) || typeof c.feature !== 'string' || !slug.test(c.feature) || !['draft', 'skip', 'hold'].includes(c.decision)) throw new Error('Each candidate needs an evidence id, stable feature id and draft/skip/hold decision');
     const source = await json(join(dir, 'evidence', `${c.evidenceId}.json`));
-    if (!allowed.has(source.sourceKey)) throw new Error('Candidate is not from an opted-in source');
-    const citation = required(c.citation, 'upstream citation');
-    if (clean(citation).length < 8 || !clean(source.notes).includes(clean(citation))) throw new Error('Citation must be an excerpt of the collected upstream evidence');
+    if (!allowed.has(source.sourceKey) && !matchingProbe(cfg.target, cfg.sweep, source)) throw new Error('Candidate is not from an opted-in source or probe');
+    const citation = required(c.citation, 'evidence citation');
+    if (clean(citation).length < 8 || !clean(source.notes).includes(clean(citation))) throw new Error('Citation must be an excerpt of the collected evidence');
     const row = {
       rank: ranked.length + 1, evidenceId: c.evidenceId, sourceUrl: source.url, feature: c.feature, decision: c.decision,
       title: required(c.title, 'title', 140), citation, reason: required(c.reason, 'reason'), targetEvidence: required(c.targetEvidence, 'destination evidence')
     };
+    if (source.localCheck) row.localCheck = source.localCheck;
     if (c.decision === 'draft') {
       row.acceptance = required(c.acceptance, 'focused acceptance check');
       if (!['original', 'licensed'].includes(c.reuse)) throw new Error('A draft needs an original implementation or verified reuse rights');
@@ -142,14 +146,20 @@ async function queueOne(dir, target, proposal) {
 export async function execute(command, flags, dependencies = {}) {
   const { get = publicGet } = dependencies;
   const runner = ['plan', 'prepare', 'deliver'].includes(command);
-  if (!runner && !['scan', 'event', 'review'].includes(command)) throw new Error('Unknown command (see --help)');
+  if (!runner && !['scan', 'sweep', 'event', 'review'].includes(command)) throw new Error('Unknown command (see --help)');
   if (!flags.config) throw new Error('--config is required');
   if (flags.queue && command !== 'review') throw new Error('--queue is only for review');
   if (['review', 'event'].includes(command) && !flags.input) throw new Error('--input is required');
   const raw = await json(flags.config);
   const cfg = settings(raw);
   const dir = resolve(flags['state-dir'] ?? join(dirname(resolve(flags.config)), '.upstream-scout'));
-  if (runner) return run(command, cfg.target, raw.execution, dir, new Set(cfg.sources.map(sourceIdentity)), flags, dependencies);
+  if (runner) return run(command, cfg.target, raw.execution, dir, new Set(cfg.sources.map(sourceIdentity)), flags, dependencies, cfg.sweep);
+  if (command === 'sweep') {
+    const { findings, ...result } = await sweepChecks(dir, cfg.target, cfg.sweep, dependencies);
+    const evidence = [];
+    for (const row of findings) evidence.push(await saveEvidence(dir, cfg.target, null, row));
+    return { ...result, evidence };
+  }
   if (command === 'scan') return scan(cfg, dir, get);
   if (command === 'event') {
     const event = eventWake(await json(flags.input));

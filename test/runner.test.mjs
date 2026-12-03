@@ -127,6 +127,42 @@ test('a verified draft is recovered on duplicate delivery, updated in place, and
   assert.equal((await f.call('plan')).job.proposal.feature, 'second');
 }));
 
+test('a fix sweep without watched releases proves red to green before opening one draft', () => fixture(async f => {
+  const bug = 'Settings reset ignores reduced motion';
+  const settings = { ...f.settings, sources: [], fixSweep: { enabled: true, checkout: f.checkout, probes: [
+    { id: 'reset-motion', title: 'Reset preserves reduced motion', failureText: bug, argv: ['node', '-e', `if (require('./app.cjs') !== 'pass fixed') { console.error('${bug}'); process.exit(1); }`] },
+    { id: 'not-a-match', title: 'Mismatched exit', failureText: 'An expected functional failure', argv: ['node', '-e', 'process.exit(2)'] },
+    { id: 'passes', title: 'Working path', argv: ['node', '--check', 'app.cjs'] }
+  ] } };
+  await writeFile(f.config, JSON.stringify(settings));
+  assert.equal((await f.call('scan')).status, 'ignored');
+  const scanned = await f.call('sweep');
+  assert.deepEqual(scanned.checks.map(c => c.status), ['reproduced', 'unavailable', 'passed']);
+  assert.equal(scanned.evidence.length, 1);
+  const item = scanned.evidence[0];
+  assert.equal(item.localCheck.sha, f.bareGit(['rev-parse', 'main']));
+  assert.match(item.notes, /failed twice/);
+  assert.equal((await f.call('sweep')).evidence[0].id, item.id);
+  assert.equal(f.prs.length, 0);
+
+  const input = join(f.checkout, '..', 'fix-review.json');
+  await writeFile(input, JSON.stringify({ candidates: [{ evidenceId: item.id, feature: 'reset-motion', decision: 'draft', title: 'Preserve reduced motion on reset', citation: bug, targetEvidence: 'app.cjs reset', reason: 'The reset reproducibly clears the preference.', acceptance: 'Reset preserves reduced motion', reuse: 'original' }] }));
+  assert.equal((await f.call('review', { input, queue: true })).queue.status, 'queued');
+  const p = await f.call('prepare');
+  await f.change(p, "module.exports = 'pass unrelated';\n");
+  const unaffected = await f.call('deliver', { plan: p.planId });
+  assert.equal(unaffected.status, 'checks-failed');
+  assert.deepEqual(unaffected.checks.map(c => c.group), ['reproduction', 'regression']);
+  assert.equal(f.prs.length, 0);
+  await f.change(p, "module.exports = 'pass fixed';\n");
+  const delivered = await f.call('deliver', { plan: p.planId });
+  assert.equal(delivered.status, 'opened');
+  assert.deepEqual(delivered.checks.map(c => c.group), ['reproduction', 'regression', 'project', 'acceptance']);
+  assert.equal((await f.call('deliver', { plan: p.planId })).status, 'already-published');
+  assert.equal(f.prs.length, 1);
+  assert.equal(f.prs[0].draft, true);
+}));
+
 test('delivery stays disabled without opt-in and fails closed on target drift after checks', () => fixture(async f => {
   await f.note(1, 'first');
   await writeFile(f.config, JSON.stringify({ ...f.settings, execution: { ...f.settings.execution, allowDraftWrites: false } }));

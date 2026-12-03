@@ -1,21 +1,26 @@
-# Upstream Scout
+# Patch Lookout
 
-Watch repositories and release pages you opt into. Let your coding agent rank what fits, then maintain **one tested draft PR per GitHub destination**. You decide what merges. Nothing runs or writes to GitHub just because you install the skill.
+Watch the GitHub repositories and release pages you opt into, and use your own checks to find reproducible bugs in the target project. Let your coding agent rank the findings, then maintain **one tested draft PR per GitHub destination**. You decide what merges. Nothing runs or writes to GitHub just because you install the skill.
 
 ```mermaid
 flowchart TD
     A[Opt in to a target and sources] --> B[Release event or daily poll]
-    B --> C[Read notes and rank against the target]
-    C --> D{One draft already open?}
+    A2[Opt in to a fix sweep with trusted probes] --> S[sweep --config]
+    B --> C[Upstream source evidence]
+    S --> C2[Local-check evidence: pinned target and log excerpt]
+    C --> R[Rank against the target]
+    C2 --> R
+    R --> D{One draft already open?}
     D -->|No| E[Pick the next eligible job]
     D -->|Yes, same goal| E2[Prepare an update to that draft]
     D -->|Yes, unrelated| W[Keep idea in backlog]
     E --> F[Build in a separate worktree]
     E2 --> F
-    F --> G{Project and acceptance checks pass?}
+    F --> G{Required checks pass?}
+    V[For a local bug: reproduce on the starting commit and pass on the candidate] -.-> G
     G -->|Yes| H[Open or update the same draft]
     G -->|No| I[Report failure; leave branch untouched]
-    H -->|Human merges| B
+    H -->|Human merges| J[Next wake-up]
 ```
 
 ## Install
@@ -23,17 +28,25 @@ flowchart TD
 For Pi-compatible agents (including T3's Pi runtime), install the pinned Git package and reload the agent session:
 
 ```sh
-pi install git:github.com/0xHayd3n/upstream-scout@v0.2.0
+pi install git:github.com/0xHayd3n/patch-lookout@v0.3.0
 ```
 
-In chat, say **“Enable Upstream Scout for this repo”** or invoke `/skill:upstream-scout`. For other agents, clone this repo, use the skill under [`skills/upstream-scout`](skills/upstream-scout/SKILL.md), or call `node bin/scout.mjs` from the checkout. Node 22+ is required; Git and authenticated GitHub CLI are also required for draft delivery. There is no hosted backend or npm registry install.
+In chat, say **“Enable Patch Lookout for this repo”** or invoke `/skill:patch-lookout`. For other agents, clone this repo, use the skill under [`skills/patch-lookout`](skills/patch-lookout/SKILL.md), or call `node bin/scout.mjs` from the checkout. Node 22+ is required; Git and authenticated GitHub CLI are also required for draft delivery. There is no hosted backend or npm registry install.
+
+Bite-size workflows: [triage](skills/patch-lookout/references/triage.md), [reproduce and verify](skills/patch-lookout/references/reproduce-verify.md), [PR handoff](skills/patch-lookout/references/pr-handoff.md).
+
+## Migrating from Upstream Scout
+
+Patch Lookout is the new name for Upstream Scout. Existing pinned Git installs keep working through GitHub’s redirect. On upgrade, the `upstream-scout` command remains a supported alias, and existing configs, state directories (including `.upstream-scout`), queued jobs, prepared plans, and open draft PRs are untouched. The old `upstream-scout` skill still resolves and now points at the `patch-lookout` skill.
+
+Switch when convenient: run `patch-lookout` instead of `upstream-scout`, keep the same `--config` and state directory, and install the new tag above. Nothing is rewritten on disk, and no draft is renamed or republished.
 
 ## Read-only by default
 
-Copy [`examples/scout.json`](examples/scout.json) to a project-specific file and replace the placeholders. Keep this config and its state directory stable and outside the edited checkout. In these examples `upstream-scout` means `node /path/to/upstream-scout/bin/scout.mjs` (or the binary from the release archive).
+Copy [`examples/scout.json`](examples/scout.json) to a project-specific file and replace the placeholders. Keep this config and its state directory stable and outside the edited checkout. In these examples `patch-lookout` means `node /path/to/patch-lookout/bin/scout.mjs` (or the binary from the release archive).
 
 ```sh
-upstream-scout scan --config /path/to/scout.json
+patch-lookout scan --config /path/to/scout.json
 ```
 
 The first scan records up to five published GitHub releases per source, the public update section of each configured ModDB listing, and the pinned destination head and open PRs. Set `branch` on a GitHub source to include the **unreleased** range since the latest release. This is bounded, not a history import. Same-URL note edits can be new evidence. An unreadable or incomplete ModDB page is reported unavailable; nothing is guessed from RSS and no installer is fetched. An authenticated host may wake the scan using `event --input <verified-release-event.json>`: the CLI uses only an opted-in repo and release ID, fetching the notes directly from GitHub. Poll daily with `scan` when event delivery isn't available.
@@ -43,11 +56,11 @@ Give the scan to your agent. The agent compares behavior, inspects overlapping P
 ```json
 {
   "candidates": [{
-    "evidenceId": "<id from scan>",
+    "evidenceId": "<id from scan or sweep>",
     "feature": "keyboard-settings-navigation",
     "decision": "draft",
     "title": "Make Settings keyboard navigable",
-    "citation": "Exact excerpt from the upstream notes",
+    "citation": "Exact excerpt from the upstream notes or local-check log",
     "reason": "The target has no keyboard entry to Settings",
     "targetEvidence": "Pinned target path or PR showing the gap",
     "acceptance": "Open, change and close Settings using only a keyboard",
@@ -58,15 +71,49 @@ Give the scan to your agent. The agent compares behavior, inspects overlapping P
 
 Use `hold` or `skip` when work is not eligible; those rows do not need `acceptance` or `reuse`. Licensed reuse requires `reuse: "licensed"` and `licenseEvidence`. The CLI verifies that the quote occurs in captured notes; it does not infer target behavior, prove licensing, or choose candidates without an agent. `review --input <ranked.json>` records decisions; add `--queue` to queue at most the first eligible job. The same destination and feature or evidence cannot create a duplicate job in the same state directory. Scan/event/review never write to GitHub.
 
+## Fix sweep (opt-in)
+
+A sweep runs your own trusted diagnostic commands against the published destination, so a real failure can become evidence even when no upstream source exists. It is off unless the config sets `fixSweep.enabled: true`, and `sources: []` is allowed only when the sweep is enabled.
+
+```json
+{
+  "target": { "repository": "your-org/your-product", "ref": "main" },
+  "sources": [],
+  "fixSweep": {
+    "enabled": true,
+    "checkout": "/absolute/path/to/a/dedicated-origin-matching-clone",
+    "probes": [
+      { "id": "settings-open", "title": "Open Settings from the menu", "argv": ["node", "/trusted/probes/settings-open.mjs"], "failureText": "Settings did not open", "timeoutMs": 120000 }
+    ]
+  }
+}
+```
+
+See [`examples/fix-sweep.json`](examples/fix-sweep.json).
+
+```sh
+patch-lookout sweep --config /path/to/fix-sweep.json
+```
+
+- `checkout` must be an absolute path to a dedicated clone whose `origin` fetch URL matches the target. Delivery separately validates the push URL.
+- `probes` are 1–16 trusted argv arrays with stable lowercase IDs, a title, and an optional `timeoutMs` (default 2 minutes, max 30). Keep probe scripts outside the writable scope. Each invocation gets a disposable worktree pinned to the **published** destination, leaving your working checkout alone.
+- A finding requires the same **normal nonzero exit and failure signature** in two fresh worktrees. Set `failureText` to a stable literal printed only for the behavior you intend to check; this filters out unrelated failures. Without it, the tool compares a bounded normalized excerpt. A signal, launch error, timeout, or flaky result is unavailable, not evidence.
+- Each finding produces a **local-check evidence** packet with the probe id and title, the pinned target SHA, and a bounded log excerpt. It goes into the same evidence store and the same `review`/queue pipeline as source evidence; cite the excerpt as the candidate's `citation`.
+- `sweep` never writes to GitHub. It does not create, push, or comment on anything.
+- For a local fix, `deliver` re-runs the same probe on the plan's starting commit and on the candidate **before** `projectChecks` and `acceptanceChecks`. The starting commit must reproduce the failure and the candidate must pass. Later edits to that draft must keep previously fixed probes passing.
+- An active draft accepts only a related fix: `prepare --input <related.json>` with the active `feature`, a new evidence id, an exact `citation` from the log, and a `reason` explaining why it serves the same goal.
+- Progress, timeouts, or instrumentation that cannot fail isolated from the fix are held for a human, not retried as evidence.
+- Run probes only on a trusted isolated worker, and never turn a sweep into a security or exploit scan. Probe argv runs with the runner account's privileges; the disposable worktree is not a sandbox.
+
 ## Enable one draft lane
 
 Start with [`examples/execution.json`](examples/execution.json). Authorize one destination with `execution.allowDraftWrites`, a **dedicated target clone**, allowed paths (`src/` means a directory prefix), named project commands, and named owner acceptance commands. Prefer a repo-scoped credential with contents and pull request write access, no administrative permissions, and branch protection for the target. Do not copy a personal credential into configuration. Commands are direct argv arrays; wrap shell-specific commands in a trusted script. Keep gate scripts and their inputs outside the writable scope. Use a dedicated low-privilege OS account or isolated worker: worktrees and stripped credential environment variables are **not** an execution sandbox. Run only trusted project code and checks. Set up a single runner and state directory per destination; distributed coordination is not included.
 
 ```sh
-upstream-scout plan --config /path/to/scout.json
-upstream-scout prepare --config /path/to/scout.json
+patch-lookout plan --config /path/to/scout.json
+patch-lookout prepare --config /path/to/scout.json
 # Agent commits the implementation in the returned worktree.
-upstream-scout deliver --config /path/to/scout.json --plan <plan-id>
+patch-lookout deliver --config /path/to/scout.json --plan <plan-id>
 ```
 
 `deliver` checks the candidate's scope, tests its committed tree in a separate worktree, and rechecks the target/PR pins before pushing. A failed check cannot publish. Existing drafts must still be owned, draft and at a previously checked head. For new evidence that serves the same goal, run `prepare --input <related.json>` with the active `feature`, new `evidenceId`, exact `citation`, and a `reason` for updating the same PR. A passing update fast-forwards its branch and posts the checks for that commit. Unrelated findings stay queued. The runner never merges or marks a draft ready. A human merge advances the lane at the next wake-up; closing without merging holds it for review.
@@ -75,6 +122,6 @@ For unattended operation, follow the [T3 runbook](integrations/t3-scout.md) or b
 
 ## Verification and license
 
-`npm test` covers scan/event evidence, same-URL changes, duplicates, outside-scope edits, both check gates, remote drift, interrupted delivery, draft update and merge progression. The initial GitHub smoke used a private synthetic fixture, not a real production checkout. It exercised both failed gates, a same-draft update, a lost create response, repeat delivery, and next-job promotion after an operator merge. It did not test every organization ruleset, webhook provider, or long-running deployment.
+`npm test` covers scan/event evidence, same-URL changes, duplicates, fix sweeps with no watched releases, outside-scope edits, both check gates, remote drift, interrupted delivery, draft updates, and merge progression. The initial GitHub smoke used a private synthetic fixture, not a real production checkout. It exercised both failed gates, a same-draft update, a lost create response, repeat delivery, and next-job promotion after an operator merge. A second private fixture found a settings-reset regression with zero watched sources, blocked a change that left it broken, and opened exactly one draft after the fix passed. These checks do not cover every organization ruleset, webhook provider, or long-running deployment.
 
 MIT licensed. See [LICENSE](LICENSE).

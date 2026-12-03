@@ -2,14 +2,15 @@
 import { parseArgs } from 'node:util';
 import { execute } from '../src/scout.mjs';
 
-const help = `upstream-scout scan   --config <file>
-upstream-scout event  --config <file> --input <trusted GitHub release payload>
-upstream-scout review  --config <file> --input <ranked review> [--queue]
-upstream-scout plan    --config <file>
-upstream-scout prepare --config <file> [--input <related-evidence.json>]
-upstream-scout deliver --config <file> --plan <plan id>
+const help = `patch-lookout scan    --config <file>
+patch-lookout sweep   --config <file>
+patch-lookout event   --config <file> --input <trusted GitHub release payload>
+patch-lookout review  --config <file> --input <ranked review> [--queue]
+patch-lookout plan    --config <file>
+patch-lookout prepare --config <file> [--input <related-evidence.json>]
+patch-lookout deliver --config <file> --plan <plan id>
 
-Scan, event, and review never write to GitHub. Only deliver can push a tested
+Scan, sweep, event, and review never write to GitHub. Only deliver can push a tested
 commit or write to a draft, and only for an explicitly enabled destination.
 Use --state-dir <directory> to set a different local state directory.`;
 try {
@@ -23,6 +24,6 @@ try {
     console.log(JSON.stringify(await execute(positionals[0], values), null, 2));
   }
 } catch (error) {
-  console.error(`upstream-scout: ${error.message}`);
+  console.error(`patch-lookout: ${error.message}`);
   process.exitCode = 1;
 }
