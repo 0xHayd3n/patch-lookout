@@ -16,22 +16,25 @@ async function scenario(fn) {
   const root = await mkdtemp(join(tmpdir(), 'scout-test-'));
   try {
     const cfg = join(root, 'sources.json');
-    await writeFile(cfg, JSON.stringify({
+    const config = {
       target: { repository: base, ref: 'main' },
       sources: [{ id: 'weather', kind: 'github-releases', repository: repo }, { id: 'weather-mod', kind: 'moddb-listing', url: listing }]
-    }));
+    };
+    await writeFile(cfg, JSON.stringify(config));
     const requests = [];
     const state = {
       release,
       page: { status: 403, text: 'Forbidden' },
       get: async url => {
         requests.push(url);
+        const custom = state.response?.(url);
+        if (custom) return { status: custom.status ?? 200, text: JSON.stringify(custom.body ?? null) };
         if (url === listing) return state.page;
         const json = url.includes('/pulls?') ? [] : url.endsWith('/commits/main') ? { sha } : url.endsWith('/releases/123') ? state.release : [state.release];
         return { status: 200, text: JSON.stringify(json) };
       }
     };
-    await fn({ call: (command, flags = {}) => execute(command, { config: cfg, ...flags }, { get: state.get }), requests, state, root });
+    await fn({ call: (command, flags = {}) => execute(command, { config: cfg, ...flags }, { get: state.get }), requests, state, root, cfg, config });
   } finally { await rm(root, { recursive: true, force: true }); }
 }
 const candidate = (packet, feature = 'keyboard-settings', decision = 'draft') => ({
@@ -94,6 +97,41 @@ test('inbox keeps human feedback across renamed recommendations without remote w
   assert.equal(visible.cards[0].choice.decision, 'build-next');
   assert.equal((await call('review', { input })).queue.status, 'not-requested');
   await assert.rejects(readdir(join(root, '.patch-lookout', 'jobs')), { code: 'ENOENT' });
+}));
+
+test('overlap reports exact PR and sync paths and never treats incomplete coverage as clear', async () => scenario(async ({ call, root, requests, state, cfg, config }) => {
+  const [packet] = (await call('scan')).evidence;
+  const input = join(root, 'review.json');
+  const review = async paths => {
+    await writeFile(input, JSON.stringify({ candidates: [{ ...candidate(packet), paths }] }));
+    return call('review', { input });
+  };
+  const upstream = { repository: 'vendor/original', ref: 'main' };
+  let unavailable = false, many = false;
+  const head = 'a'.repeat(40);
+  state.response = url => {
+    if (url.includes('/pulls?')) return { body: Array.from({ length: many ? 100 : 1 }, (_, i) => ({ number: i + 7, title: 'Settings cleanup', html_url: 'https://github.com/project/client/pull/7' })) };
+    if (url.includes('/pulls/')) return unavailable ? { status: 403 } : { body: [{ filename: 'src/preferences.js', previous_filename: 'src/settings.js' }] };
+    if (url.includes('/vendor/original/commits/')) return { body: { sha: head } };
+    if (url.includes('/compare/')) return { body: { status: 'diverged', ahead_by: 1, files: [{ filename: 'src/keyboard.js' }] } };
+  };
+  const off = await review(['src/settings.js', 'src/keyboard.js']);
+  assert.equal(off.overlap.upstream.status, 'off');
+  assert(!requests.some(url => url.includes('/compare/')));
+  assert.deepEqual(off.candidates[0].overlap.pullRequests[0].paths, ['src/settings.js']);
+  await writeFile(cfg, JSON.stringify({ ...config, overlap: { upstream } }));
+  const hit = await review(['src/settings.js', 'src/keyboard.js']);
+  assert.equal(hit.overlap.target.sha, sha);
+  assert.equal(hit.overlap.upstream.head, head);
+  assert.deepEqual(hit.candidates[0].overlap.incoming, ['src/keyboard.js']);
+  assert.match(hit.overlap.disclaimer, /not a conflict/);
+  assert.equal((await review(['src/different.js'])).candidates[0].overlap.status, 'no-exact-match');
+  unavailable = true;
+  assert.equal((await review(['src/different.js'])).candidates[0].overlap.status, 'incomplete');
+  unavailable = false;
+  many = true;
+  assert.equal((await review(['src/different.js'])).overlap.pullRequests.truncated, true);
+  assert.equal(hit.queue.status, 'not-requested');
 }));
 
 test('only an opted-in published event triggers a fetch and event-body text is not evidence', async () => scenario(async ({ call, root, requests, state }) => {

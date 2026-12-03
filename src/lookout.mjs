@@ -6,6 +6,7 @@ import { run } from './runner.mjs';
 import { configureSweep, matchingProbe, sweepChecks } from './checks.mjs';
 import { parked, save } from './state.mjs';
 import { aliasesFor, decide, inbox, recordInbox } from './inbox.mjs';
+import { candidatePaths, overlap } from './overlap.mjs';
 
 const repoName = /^[\w.-]{1,100}\/[\w.-]{1,100}$/;
 const refName = /^[a-zA-Z0-9._/-]{1,180}$/;
@@ -35,7 +36,9 @@ function settings(raw) {
   if (!Array.isArray(items) || items.length > 20 || (!items.length && !sweep)) throw new Error('Configure opted-in sources or enable a fix sweep');
   const sources = items.map(readSource);
   if (new Set(sources.map(s => s.id)).size !== sources.length) throw new Error('Source ids must be unique');
-  return { target: { repository: t.repository, ref: t.ref }, sources, sweep };
+  const sync = raw.overlap?.upstream;
+  if (sync != null && (!validRepo(sync?.repository) || !validRef(sync?.ref))) throw new Error('overlap.upstream must give one GitHub repository and ref');
+  return { target: { repository: t.repository, ref: t.ref }, sources, sweep, sync: sync && { repository: sync.repository, ref: sync.ref } };
 }
 const sourceIdentity = source => [source.kind, source.id, source.repository?.toLowerCase() ?? source.url].join(':');
 async function createOnce(file, data) {
@@ -107,7 +110,7 @@ async function reviewed(dir, cfg, { candidates }) {
     if (clean(citation).length < 8 || !clean(source.notes).includes(clean(citation))) throw new Error('Citation must be an excerpt of the collected evidence');
     const row = {
       rank: ranked.length + 1, evidenceId: c.evidenceId, sourceUrl: source.url, feature: c.feature, decision: c.decision,
-      aliases: aliasesFor(c),
+      aliases: aliasesFor(c), paths: candidatePaths(c.paths),
       title: required(c.title, 'title', 140), citation, reason: required(c.reason, 'reason'), targetEvidence: required(c.targetEvidence, 'destination evidence')
     };
     if (source.localCheck) row.localCheck = source.localCheck;
@@ -195,14 +198,18 @@ export async function execute(command, flags, dependencies = {}) {
   }
   const review = await json(flags.input);
   const candidates = await reviewed(dir, cfg, review);
+  const target = flags.queue || candidates.some(c => c.paths.length) ? await targetSnapshot(get, cfg.target).catch(() => null) : null;
+  const warnings = await overlap(get, target, candidates, cfg.sync);
+  if (warnings?.candidates.length) {
+    for (const [i, row] of candidates.entries()) row.overlap = warnings.candidates[i];
+  }
   const cards = await recordInbox(dir, cfg.target, candidates);
   if (cards.status === 'busy') return { status: 'reviewed', candidates, queue: { status: 'busy', reason: cards.reason } };
   let queue = { status: 'not-requested' };
   if (flags.queue) {
     if (!cards.candidates.length) queue = { status: 'no-eligible-candidate' };
     else {
-      const target = await targetSnapshot(get, cfg.target);
-      queue = target.prsMayBeTruncated ? { status: 'held', reason: 'Open PR list exceeds the first page' } : await queueOne(dir, target, cards.candidates, review.targetSha);
+      queue = !target ? { status: 'held', reason: 'Target commit or open PR list was not available' } : target.prsMayBeTruncated ? { status: 'held', reason: 'Open PR list exceeds the first page' } : await queueOne(dir, target, cards.candidates, review.targetSha);
     }
   }
   if (queue.status !== 'busy' && queue.status !== 'held') {
@@ -210,5 +217,5 @@ export async function execute(command, flags, dependencies = {}) {
       await createOnce(reviewFile(dir, cfg.target, id), { evidenceId: id, candidates: candidates.filter(c => c.evidenceId === id) });
     }
   }
-  return { status: 'reviewed', candidates, inbox: { offered: cards.offered, suppressed: cards.suppressed }, queue };
+  return { status: 'reviewed', candidates, inbox: { offered: cards.offered, suppressed: cards.suppressed }, ...(warnings ? { overlap: warnings } : {}), queue };
 }
