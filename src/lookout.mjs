@@ -8,33 +8,18 @@ import { parked, save } from './state.mjs';
 import { aliasesFor, decide, inbox, recordInbox } from './inbox.mjs';
 import { candidatePaths, overlap } from './overlap.mjs';
 import { health, observe, sourceIdentity } from './health.mjs';
+import { init, readSource, sourceDecision, validRef, validRepo, watchlist } from './watchlist.mjs';
 
-const repoName = /^[\w.-]{1,100}\/[\w.-]{1,100}$/;
-const refName = /^[a-zA-Z0-9._/-]{1,180}$/;
 const slug = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const idPattern = /^[a-f0-9]{64}$/;
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 async function json(path) { return JSON.parse(await readFile(path, 'utf8')); }
-function validRepo(repo) { return typeof repo === 'string' && repoName.test(repo) && !repo.split('/').some(part => /^\.{1,2}$/.test(part)); }
-function validRef(ref) { return typeof ref === 'string' && refName.test(ref) && !ref.split('/').some(part => !part || /^\.{1,2}$/.test(part)); }
-function readSource(s) {
-  if (!s || typeof s.id !== 'string' || !slug.test(s.id)) throw new Error('Each source needs a stable lowercase id');
-  if (s.kind === 'github-releases' && validRepo(s.repository)) {
-    const limit = s.limit ?? 5;
-    if (!Number.isInteger(limit) || limit < 1 || limit > 5 || (s.branch != null && !validRef(s.branch))) throw new Error(`Invalid release limit or branch for ${s.id}`);
-    return { kind: s.kind, id: s.id, repository: s.repository, limit, branch: s.branch };
-  }
-  if (s.kind === 'moddb-listing' && /^https:\/\/www\.moddb\.com\/mods\/[a-z0-9_-]+\/downloads\/[a-z0-9_-]+\/?$/i.test(s.url ?? '')) {
-    return { kind: s.kind, id: s.id, url: s.url.replace(/\/$/, '') };
-  }
-  throw new Error(`Unsupported opt-in source: ${s.id}`);
-}
 function settings(raw) {
   const t = raw?.target;
   if (!validRepo(t?.repository) || !validRef(t?.ref)) throw new Error('target must specify a GitHub repository and branch ref');
   const sweep = configureSweep(raw.fixSweep);
   const items = raw.sources ?? [];
-  if (!Array.isArray(items) || items.length > 20 || (!items.length && !sweep)) throw new Error('Configure opted-in sources or enable a fix sweep');
+  if (!Array.isArray(items) || items.length > 20) throw new Error('Use up to 20 opted-in sources');
   const sources = items.map(readSource);
   if (new Set(sources.map(s => s.id)).size !== sources.length) throw new Error('Source ids must be unique');
   const sync = raw.overlap?.upstream;
@@ -70,17 +55,21 @@ async function saveEvidence(dir, target, source, item) {
     needsReview: !await exists(reviewFile(dir, target, id))
   };
 }
-async function scan(cfg, dir, get, event) {
-  const chosen = event ? cfg.sources.filter(s => s.kind === 'github-releases' && s.repository.toLowerCase() === event.repository) : cfg.sources;
-  if (!chosen.length) return { status: 'ignored', reason: 'Repository is not opted in', evidence: [] };
+const reasonFor = error => String(error.message ?? 'Source could not be read').replace(/\s+/g, ' ').slice(0, 250);
+const fetchSource = (get, source, releaseId) => source.kind === 'github-releases' ? githubChanges(get, source, releaseId) : moddbChanges(get, source);
+
+async function scan(cfg, dir, get, { event, source } = {}) {
+  if (source && !cfg.sources.some(s => s.id === source)) throw new Error('No source with that id');
+  const chosen = cfg.sources.filter(s => !s.paused && (!source || s.id === source) && (!event || (s.kind === 'github-releases' && s.repository.toLowerCase() === event.repository)));
+  if (!chosen.length) return { status: 'ignored', reason: source ? 'Source is paused' : event ? 'Repository is not actively watched' : 'No active watched sources', sources: [], evidence: [], digest: { status: 'quiet', needsReview: 0, notices: [] } };
   const target = await targetSnapshot(get, cfg.target);
   const sources = [];
   const evidence = [];
   for (const s of chosen) {
     let items;
-    try { items = s.kind === 'github-releases' ? await githubChanges(get, s, event?.releaseId) : await moddbChanges(get, s); }
+    try { items = await fetchSource(get, s, event?.releaseId); }
     catch (error) {
-      const reason = String(error.message ?? 'Source could not be read').replace(/\s+/g, ' ').slice(0, 250);
+      const reason = reasonFor(error);
       sources.push({ id: s.id, status: 'unavailable', reason, ...(!event ? { health: await observe(dir, cfg.target, s, { reason }) } : {}) });
       continue;
     }
@@ -90,7 +79,22 @@ async function scan(cfg, dir, get, event) {
     const ids = rows.map(row => row.id);
     sources.push({ id: s.id, status: rows.length ? 'checked' : 'no-published-updates', evidence: ids, ...(!event ? { health: await observe(dir, cfg.target, s, { ids }) } : {}) });
   }
-  return { status: 'scanned', target, sources, evidence };
+  const notices = sources.filter(row => row.health?.notice).map(row => ({ source: row.id, notice: row.health.notice }));
+  const needsReview = evidence.filter(e => e.needsReview).length;
+  return { status: 'scanned', target, sources, evidence, digest: { status: needsReview || notices.length ? 'report' : 'quiet', needsReview, notices } };
+}
+
+async function manageSource(dir, file, raw, flags, get) {
+  const result = await sourceDecision(file, raw, flags);
+  if (result.status === 'preview-only') {
+    try { return { ...result, preview: await fetchSource(get, result.source) }; }
+    catch (error) { return { ...result, preview: [], reason: reasonFor(error) }; }
+  }
+  if (!result.firstScan) return result;
+  const current = settings(await json(file));
+  const { firstScan, ...added } = result;
+  try { return { ...added, scan: await scan(current, dir, get, { source: result.source.id }) }; }
+  catch (error) { return { ...added, scan: { status: 'unavailable', reason: reasonFor(error) } }; }
 }
 function eventWake(payload) {
   if (['published', 'edited'].includes(payload?.action) && validRepo(payload.repository?.full_name) && Number.isSafeInteger(payload.release?.id) && payload.release.id > 0) {
@@ -180,13 +184,17 @@ async function queueOne(dir, target, candidates, reviewedSha) {
 export async function execute(command, flags, dependencies = {}) {
   const { get = publicGet } = dependencies;
   const runner = ['plan', 'prepare', 'deliver', 'resume'].includes(command);
-  if (!runner && !['scan', 'sweep', 'event', 'review', 'inbox', 'decide', 'health'].includes(command)) throw new Error('Unknown command (see --help)');
+  if (!runner && !['init', 'source', 'watchlist', 'scan', 'sweep', 'event', 'review', 'inbox', 'decide', 'health'].includes(command)) throw new Error('Unknown command (see --help)');
   if (!flags.config) throw new Error('--config is required');
   if (flags.queue && command !== 'review') throw new Error('--queue is only for review');
   if (['review', 'event'].includes(command) && !flags.input) throw new Error('--input is required');
-  const raw = await json(flags.config);
+  const file = resolve(flags.config);
+  if (command === 'init') return init(file, flags);
+  const raw = await json(file);
   const cfg = settings(raw);
-  const dir = resolve(flags['state-dir'] ?? join(dirname(resolve(flags.config)), '.patch-lookout'));
+  const dir = resolve(flags['state-dir'] ?? join(dirname(file), '.patch-lookout'));
+  if (command === 'source') return manageSource(dir, file, raw, flags, get);
+  if (command === 'watchlist') return watchlist(raw, dir, cfg.target, cfg.sources);
   if (runner) return run(command, cfg.target, raw.execution, dir, new Set(cfg.sources.map(sourceIdentity)), flags, dependencies, cfg.sweep);
   if (command === 'health') return health(dir, cfg.target, cfg.sources);
   if (command === 'inbox') return inbox(dir, cfg.target, flags);
@@ -197,10 +205,10 @@ export async function execute(command, flags, dependencies = {}) {
     for (const row of findings) evidence.push(await saveEvidence(dir, cfg.target, null, row));
     return { ...result, evidence };
   }
-  if (command === 'scan') return scan(cfg, dir, get);
+  if (command === 'scan') return scan(cfg, dir, get, { source: flags.source });
   if (command === 'event') {
     const event = eventWake(await json(flags.input));
-    return event ? scan(cfg, dir, get, event) : { status: 'ignored', reason: 'Not a published or edited release event', evidence: [] };
+    return event ? scan(cfg, dir, get, { event }) : { status: 'ignored', reason: 'Not a published or edited release event', evidence: [] };
   }
   const review = await json(flags.input);
   const candidates = await reviewed(dir, cfg, review);

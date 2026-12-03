@@ -34,20 +34,66 @@ flowchart TD
 For Pi-compatible agents (including T3's Pi runtime), install the pinned Git package and reload the agent session:
 
 ```sh
-pi install git:github.com/0xHayd3n/patch-lookout@v0.6.0
+pi install git:github.com/0xHayd3n/patch-lookout@v0.7.0
 ```
 
 In chat, say **“Enable Patch Lookout for this repo”** or invoke `/skill:patch-lookout`. For other agents, clone this repo, use the skill under [`skills/patch-lookout`](skills/patch-lookout/SKILL.md), or call `node bin/patch-lookout.mjs` from the checkout. Node 22+ is required; Git and authenticated GitHub CLI are also required for draft delivery. There is no hosted backend or npm registry install.
 
-Bite-size workflows: [triage](skills/patch-lookout/references/triage.md), [reproduce and verify](skills/patch-lookout/references/reproduce-verify.md), [PR handoff](skills/patch-lookout/references/pr-handoff.md).
+Bite-size workflows: [watchlist and source decisions](skills/patch-lookout/references/watchlist.md), [triage](skills/patch-lookout/references/triage.md), [reproduce and verify](skills/patch-lookout/references/reproduce-verify.md), [PR handoff](skills/patch-lookout/references/pr-handoff.md).
+
+## Set up in chat
+
+Say **“Enable Patch Lookout for this repo”**. Setup is a short explicit exchange, not a background watcher.
+
+1. Create a project-scoped config outside the checkout. `init` writes a local, report-only config with no sources and never overwrites an existing file:
+
+   ```sh
+   patch-lookout init --config /path/to/lookout.json --target owner/repo --ref main
+   ```
+
+2. Add only the sources you choose. When you point the agent at a concrete release page or listing, it may offer **Watch for this project**, **Use once**, or **Don't ask again**. The choice applies to that source in that task; it is not a global listener and not a prompt on every page you open.
+
+   ```sh
+   patch-lookout source --config /path/to/lookout.json --url https://github.com/owner/repo/releases
+   ```
+
+3. Review the watchlist, then scan. `watchlist` shows active and paused sources, each last successful health check, muted addresses, the current mode, and that the schedule is host-managed:
+
+   ```sh
+   patch-lookout watchlist --config /path/to/lookout.json
+   patch-lookout scan --config /path/to/lookout.json
+   ```
+
+The first scan collects at most five published releases per GitHub source; the agent ranks the shortlist with you. Scheduled reports can use `digest.status` to stay quiet when there is no unreviewed evidence or outage/recovery notice. Nothing starts monitoring simply because a source is mentioned. To poll unattended, authorize a host schedule or event integration; `watch` itself only adds the source and runs its immediate scan.
+
+### Source decisions
+
+| `--decision` | Effect |
+| --- | --- |
+| `offer` (default) | Report how the address would be watched. No fetch and no config change. |
+| `watch` | Add the canonical source and scan only that source. GitHub release-tag, file and tree links normalize to the repository; ModDB must be a download listing. |
+| `use-once` | Scan once for this conversation and return preview notes. Saves no source and no evidence. |
+| `dont-ask` | Persist suppression for the canonical address, so later offers skip it. |
+
+Pause a source without losing its history, resume it, or scan one active source:
+
+```sh
+patch-lookout source --config /path/to/lookout.json --source upstream --decision pause
+patch-lookout source --config /path/to/lookout.json --source upstream --decision resume
+patch-lookout scan --config /path/to/lookout.json --source upstream
+```
+
+`scan --source` scans only an active source; a paused source is not polled. Watching is not comparison: an upstream to compare against is still opted in with `overlap` (below), and `watch` never adds it. Pausing stops future polling but does not revoke drafts already authorized or published. The scheduler stays external and reads the same config on every wake.
 
 ## Upgrading
+
+From v0.7, setups created with `init` start report-only with no sources; existing JSON configs keep working unchanged and `watchlist` lists them alongside any sources added in chat. `dont-ask` entries and pause state are local to that config file.
 
 From v0.4, keep your configuration, `.patch-lookout/` state and existing drafts. A waiting candidate reviewed on an older target commit must be re-ranked before `prepare`. If you are upgrading from before v0.4, use the command paths above and start with `.patch-lookout/`; finish any in-flight draft with the version that opened it. The runner holds the lane if it finds an older managed draft; it will not rename or replace that draft.
 
 ## Read-only by default
 
-Copy [`examples/sources.json`](examples/sources.json) to a project-specific file and replace the placeholders. Keep this config and its state directory stable and outside the edited checkout. In these examples `patch-lookout` means `node /path/to/patch-lookout/bin/patch-lookout.mjs` (or the binary from the release archive).
+Create the config with `init` (above) or copy [`examples/sources.json`](examples/sources.json); keep it and its state directory stable and outside the edited checkout. Sources enter the config only through an explicit decision. In these examples `patch-lookout` means `node /path/to/patch-lookout/bin/patch-lookout.mjs` (or the binary from the release archive).
 
 ```sh
 patch-lookout scan --config /path/to/scout.json
@@ -98,7 +144,7 @@ Include a candidate's likely destination file names as `paths` in the ranked rev
 
 ## Fix sweep (opt-in)
 
-A sweep runs your own trusted diagnostic commands against the published destination, so a real failure can become evidence even when no upstream source exists. It is off unless the config sets `fixSweep.enabled: true`, and `sources: []` is allowed only when the sweep is enabled.
+A sweep runs your own trusted diagnostic commands against the published destination, so a real failure can become evidence even when no upstream source exists. It is off unless the config sets `fixSweep.enabled: true`. A config can have no watched sources, with or without a sweep.
 
 ```json
 {
