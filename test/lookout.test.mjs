@@ -170,6 +170,45 @@ test('ModDB text edits at the same address remain visible; blocked or incomplete
   assert.notEqual(next.id, first.id);
 }));
 
+test('source health separates baseline, change, no change and outage with one notice and recovery', async () => scenario(async ({ call, requests, state, root }) => {
+  const source = result => result.sources.find(s => s.id === 'weather-mod');
+  assert.equal(source(await call('health')).status, 'never-checked');
+  assert.equal(requests.length, 0);
+  let result = source(await call('scan')).health;
+  assert.equal(result.status, 'failed');
+  assert.equal(result.consecutiveFailures, 1);
+  assert.equal(result.lastSuccess, null);
+  assert.equal(result.notice, undefined);
+  result = source(await call('scan')).health;
+  assert.equal(result.notice, 'repeated-failure');
+  assert.equal(source(await call('scan')).health.notice, undefined);
+  assert.equal(source(await call('health')).lastNotice.notice, 'repeated-failure');
+  const html = notes => ({ status: 200, text: `<title>Weather Kit</title><h5>Updated</h5><time datetime="2026-11-24T06:42:03Z">Nov 24</time><h3>Changelog</h3><p>${notes}</p><hr>` });
+  state.page = html('Improved wind interpolation.');
+  result = source(await call('scan')).health;
+  assert.equal(result.status, 'baseline');
+  assert.equal(result.notice, 'recovered');
+  const unchanged = source(await call('scan')).health;
+  assert.equal(unchanged.status, 'unchanged');
+  assert.equal(unchanged.notice, undefined);
+  state.page = html('Improved low-speed wind interpolation.');
+  assert.equal(source(await call('scan')).health.status, 'changed');
+  const last = source(await call('health')).lastSuccess;
+  state.page = { status: 403, text: 'Forbidden' };
+  assert.equal(source(await call('scan')).health.lastSuccess, last);
+  state.page = html('Improved low-speed wind interpolation.');
+  assert.equal(source(await call('scan')).health.status, 'unchanged');
+  state.page = { status: 403, text: 'Forbidden' };
+  result = source(await call('scan')).health;
+  assert.equal(result.consecutiveFailures, 1);
+  assert.equal(result.notice, undefined);
+  const input = join(root, 'event.json');
+  const weather = (await call('health')).sources[0];
+  await writeFile(input, JSON.stringify({ action: 'edited', repository: { full_name: repo }, release: { id: 123 } }));
+  await call('event', { input });
+  assert.deepEqual((await call('health')).sources[0], weather);
+}));
+
 test('unverified candidate citations cannot be queued and concurrent delivery leaves one job', async () => scenario(async ({ call, root }) => {
   const packet = (await call('scan')).evidence[0];
   const input = join(root, 'review.json');

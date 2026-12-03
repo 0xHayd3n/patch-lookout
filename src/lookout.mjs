@@ -7,6 +7,7 @@ import { configureSweep, matchingProbe, sweepChecks } from './checks.mjs';
 import { parked, save } from './state.mjs';
 import { aliasesFor, decide, inbox, recordInbox } from './inbox.mjs';
 import { candidatePaths, overlap } from './overlap.mjs';
+import { health, observe, sourceIdentity } from './health.mjs';
 
 const repoName = /^[\w.-]{1,100}\/[\w.-]{1,100}$/;
 const refName = /^[a-zA-Z0-9._/-]{1,180}$/;
@@ -40,7 +41,6 @@ function settings(raw) {
   if (sync != null && (!validRepo(sync?.repository) || !validRef(sync?.ref))) throw new Error('overlap.upstream must give one GitHub repository and ref');
   return { target: { repository: t.repository, ref: t.ref }, sources, sweep, sync: sync && { repository: sync.repository, ref: sync.ref } };
 }
-const sourceIdentity = source => [source.kind, source.id, source.repository?.toLowerCase() ?? source.url].join(':');
 async function createOnce(file, data) {
   await mkdir(dirname(file), { recursive: true });
   const temp = `${file}.${randomUUID()}.tmp`;
@@ -79,11 +79,16 @@ async function scan(cfg, dir, get, event) {
   for (const s of chosen) {
     let items;
     try { items = s.kind === 'github-releases' ? await githubChanges(get, s, event?.releaseId) : await moddbChanges(get, s); }
-    catch (error) { sources.push({ id: s.id, status: 'unavailable', reason: error.message }); continue; }
+    catch (error) {
+      const reason = String(error.message ?? 'Source could not be read').replace(/\s+/g, ' ').slice(0, 250);
+      sources.push({ id: s.id, status: 'unavailable', reason, ...(!event ? { health: await observe(dir, cfg.target, s, { reason }) } : {}) });
+      continue;
+    }
     const rows = [];
     for (const item of items) rows.push(await saveEvidence(dir, target, s, item));
     evidence.push(...rows);
-    sources.push({ id: s.id, status: rows.length ? 'checked' : 'no-published-updates', evidence: rows.map(row => row.id) });
+    const ids = rows.map(row => row.id);
+    sources.push({ id: s.id, status: rows.length ? 'checked' : 'no-published-updates', evidence: ids, ...(!event ? { health: await observe(dir, cfg.target, s, { ids }) } : {}) });
   }
   return { status: 'scanned', target, sources, evidence };
 }
@@ -175,7 +180,7 @@ async function queueOne(dir, target, candidates, reviewedSha) {
 export async function execute(command, flags, dependencies = {}) {
   const { get = publicGet } = dependencies;
   const runner = ['plan', 'prepare', 'deliver', 'resume'].includes(command);
-  if (!runner && !['scan', 'sweep', 'event', 'review', 'inbox', 'decide'].includes(command)) throw new Error('Unknown command (see --help)');
+  if (!runner && !['scan', 'sweep', 'event', 'review', 'inbox', 'decide', 'health'].includes(command)) throw new Error('Unknown command (see --help)');
   if (!flags.config) throw new Error('--config is required');
   if (flags.queue && command !== 'review') throw new Error('--queue is only for review');
   if (['review', 'event'].includes(command) && !flags.input) throw new Error('--input is required');
@@ -183,6 +188,7 @@ export async function execute(command, flags, dependencies = {}) {
   const cfg = settings(raw);
   const dir = resolve(flags['state-dir'] ?? join(dirname(resolve(flags.config)), '.patch-lookout'));
   if (runner) return run(command, cfg.target, raw.execution, dir, new Set(cfg.sources.map(sourceIdentity)), flags, dependencies, cfg.sweep);
+  if (command === 'health') return health(dir, cfg.target, cfg.sources);
   if (command === 'inbox') return inbox(dir, cfg.target, flags);
   if (command === 'decide') return decide(dir, cfg.target, flags);
   if (command === 'sweep') {

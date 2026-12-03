@@ -7,6 +7,7 @@ patch-lookout sweep   --config <file>
 patch-lookout event   --config <file> --input <trusted GitHub release payload>
 patch-lookout review  --config <file> --input <ranked review> [--queue]
 patch-lookout inbox   --config <file> [--all]
+patch-lookout health  --config <file>
 patch-lookout decide  --config <file> --feature <id> --decision <build-next|later|dismiss> --reason <text>
 patch-lookout plan    --config <file>
 patch-lookout prepare --config <file> [--input <related-evidence.json>]
