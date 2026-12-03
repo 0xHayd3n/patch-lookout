@@ -8,11 +8,17 @@ import { checkedClone, checkTree, matchingProbe, trustedCommand, verifyFix } fro
 const id = /^[a-f0-9]{64}$/;
 const sha = /^[a-f0-9]{40}$/;
 const uuid = /^[a-f0-9-]{36}$/;
-// Protocol identifiers kept stable so upgrades adopt existing drafts and receipts.
-const prefix = 'upstream-scout/';
+const prefix = 'patch-lookout/';
 const branchFor = job => prefix + job.id;
-const jobMarker = job => `<!-- upstream-scout:job=${job.id} -->`;
-const checkMarker = head => `<!-- upstream-scout:checked=${head} -->`;
+const jobMarker = job => `<!-- patch-lookout:job=${job.id} -->`;
+const checkMarker = head => `<!-- patch-lookout:checked=${head} -->`;
+// Older managed branches must hold the lane, even if they have a different namespace.
+function managed(pr) {
+  const ref = String(pr.head?.ref);
+  if (ref.startsWith(prefix)) return true;
+  const match = ref.match(/^[a-z][a-z0-9-]*\/([a-f0-9]{64})$/);
+  return !!match && [...String(pr.body).matchAll(/<!-- [a-z][a-z0-9-]*:job=([a-f0-9]{64}) -->/g)].some(marker => marker[1] === match[1]);
+}
 const refFor = name => `refs/heads/${name}`;
 const keyFor = target => `${target.repository.toLowerCase()}:${target.ref}`;
 const same = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
@@ -77,7 +83,7 @@ async function next(ctx) {
   const jobs = await jobsIn(ctx);
   const open = ctx.forge.open(ctx.target.ref);
   if (!Array.isArray(open) || open.length >= 100) return { status: 'held', reason: 'Cannot verify the complete open PR list' };
-  const scoped = open.filter(pr => same(pr.head?.repo?.full_name, ctx.target.repository) && String(pr.head?.ref).startsWith(prefix));
+  const scoped = open.filter(pr => same(pr.head?.repo?.full_name, ctx.target.repository) && managed(pr));
   if (scoped.length > 1) return { status: 'held', reason: 'More than one Patch Lookout branch has an open PR; reconcile manually' };
   const login = ctx.forge.viewer();
   if (scoped.length === 1) {

@@ -3,7 +3,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { execute } from '../src/scout.mjs';
+import { execute } from '../src/lookout.mjs';
 
 const listing = 'https://www.moddb.com/mods/weather-kit/downloads/weather-kit';
 const repo = 'vendor/weather-kit';
@@ -67,7 +67,7 @@ test('an opted-in release returns evidence and a ranked local job, never a dupli
   assert.equal(later.queue.status, 'already-queued');
   await writeFile(review, JSON.stringify({ candidates: [candidate(packet, 'different-suggestion')] }));
   assert.equal((await call('review', { input: review, queue: true })).queue.status, 'already-queued');
-  assert.equal((await readdir(join(root, '.upstream-scout', 'jobs'))).length, 1);
+  assert.equal((await readdir(join(root, '.patch-lookout', 'jobs'))).length, 1);
   assert(requests.every(url => /^https:\/\/(api\.github\.com|www\.moddb\.com)\//.test(url)));
 }));
 
@@ -116,5 +116,5 @@ test('unverified candidate citations cannot be queued and concurrent delivery le
   const results = await Promise.all([call('review', { input, queue: true }), call('review', { input, queue: true })]);
   assert.deepEqual(results.filter(r => r.queue.status === 'queued').length, 1);
   assert(results.every(r => ['queued', 'busy', 'already-queued'].includes(r.queue.status)));
-  assert.equal((await readdir(join(root, '.upstream-scout', 'jobs'))).length, 1);
+  assert.equal((await readdir(join(root, '.patch-lookout', 'jobs'))).length, 1);
 }));

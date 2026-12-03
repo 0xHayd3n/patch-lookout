@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
-import { execute } from '../src/scout.mjs';
+import { execute } from '../src/lookout.mjs';
 
 const help = `patch-lookout scan    --config <file>
 patch-lookout sweep   --config <file>

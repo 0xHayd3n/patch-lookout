@@ -28,22 +28,20 @@ flowchart TD
 For Pi-compatible agents (including T3's Pi runtime), install the pinned Git package and reload the agent session:
 
 ```sh
-pi install git:github.com/0xHayd3n/patch-lookout@v0.3.0
+pi install git:github.com/0xHayd3n/patch-lookout@v0.4.0
 ```
 
-In chat, say **“Enable Patch Lookout for this repo”** or invoke `/skill:patch-lookout`. For other agents, clone this repo, use the skill under [`skills/patch-lookout`](skills/patch-lookout/SKILL.md), or call `node bin/scout.mjs` from the checkout. Node 22+ is required; Git and authenticated GitHub CLI are also required for draft delivery. There is no hosted backend or npm registry install.
+In chat, say **“Enable Patch Lookout for this repo”** or invoke `/skill:patch-lookout`. For other agents, clone this repo, use the skill under [`skills/patch-lookout`](skills/patch-lookout/SKILL.md), or call `node bin/patch-lookout.mjs` from the checkout. Node 22+ is required; Git and authenticated GitHub CLI are also required for draft delivery. There is no hosted backend or npm registry install.
 
 Bite-size workflows: [triage](skills/patch-lookout/references/triage.md), [reproduce and verify](skills/patch-lookout/references/reproduce-verify.md), [PR handoff](skills/patch-lookout/references/pr-handoff.md).
 
-## Migrating from Upstream Scout
+## Upgrading to v0.4
 
-Patch Lookout is the new name for Upstream Scout. Existing pinned Git installs keep working through GitHub’s redirect. On upgrade, the `upstream-scout` command remains a supported alias, and existing configs, state directories (including `.upstream-scout`), queued jobs, prepared plans, and open draft PRs are untouched. The old `upstream-scout` skill still resolves and now points at the `patch-lookout` skill.
-
-Switch when convenient: run `patch-lookout` instead of `upstream-scout`, keep the same `--config` and state directory, and install the new tag above. Nothing is rewritten on disk, and no draft is renamed or republished.
+Use the command and skill names shown above. Keep your target and sources configuration, update scheduled command paths, and start with the new `.patch-lookout/` state directory. Finish any in-flight draft with the version that opened it before switching a write-enabled runner. The new runner holds the lane if it finds an older managed draft; it will not rename or replace that draft. Review any pending queue entries against the new baseline before adding them back.
 
 ## Read-only by default
 
-Copy [`examples/scout.json`](examples/scout.json) to a project-specific file and replace the placeholders. Keep this config and its state directory stable and outside the edited checkout. In these examples `patch-lookout` means `node /path/to/patch-lookout/bin/scout.mjs` (or the binary from the release archive).
+Copy [`examples/sources.json`](examples/sources.json) to a project-specific file and replace the placeholders. Keep this config and its state directory stable and outside the edited checkout. In these examples `patch-lookout` means `node /path/to/patch-lookout/bin/patch-lookout.mjs` (or the binary from the release archive).
 
 ```sh
 patch-lookout scan --config /path/to/scout.json
@@ -118,7 +116,7 @@ patch-lookout deliver --config /path/to/scout.json --plan <plan-id>
 
 `deliver` checks the candidate's scope, tests its committed tree in a separate worktree, and rechecks the target/PR pins before pushing. A failed check cannot publish. Existing drafts must still be owned, draft and at a previously checked head. For new evidence that serves the same goal, run `prepare --input <related.json>` with the active `feature`, new `evidenceId`, exact `citation`, and a `reason` for updating the same PR. A passing update fast-forwards its branch and posts the checks for that commit. Unrelated findings stay queued. The runner never merges or marks a draft ready. A human merge advances the lane at the next wake-up; closing without merging holds it for review.
 
-For unattended operation, follow the [T3 runbook](integrations/t3-scout.md) or bind those steps to your own scheduler/agent. On a transient delivery failure, retry the **same plan**; keep the worktree and state until delivery is confirmed. A stale `delivery.lock` or `queue.lock` should only be removed after verifying no writer is active. Checked worktrees from old plans can be removed with `git worktree remove` on the dedicated clone after they are no longer needed. Orphaned or manually edited branches are held for operator reconciliation, never overwritten. A machine that is offline cannot act on a release.
+For unattended operation, follow the [T3 runbook](integrations/t3-runbook.md) or bind those steps to your own scheduler/agent. On a transient delivery failure, retry the **same plan**; keep the worktree and state until delivery is confirmed. A stale `delivery.lock` or `queue.lock` should only be removed after verifying no writer is active. Checked worktrees from old plans can be removed with `git worktree remove` on the dedicated clone after they are no longer needed. Orphaned or manually edited branches are held for operator reconciliation, never overwritten. A machine that is offline cannot act on a release.
 
 ## Verification and license
 

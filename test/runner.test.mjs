@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { git } from '../src/forge.mjs';
-import { execute } from '../src/scout.mjs';
+import { execute } from '../src/lookout.mjs';
 
 const repo = 'fixture/project', sourceRepo = 'fixture/upstream';
 const target = { repository: repo, ref: 'main' };
@@ -163,6 +163,16 @@ test('a fix sweep without watched releases proves red to green before opening on
   assert.equal(f.prs[0].draft, true);
 }));
 
+test('an older managed draft blocks the new namespace from making a competing PR', () => fixture(async f => {
+  await f.note(1, 'first');
+  const id = 'c'.repeat(64), ref = `previous-lane/${id}`;
+  git(f.checkout, ['push', 'origin', `HEAD:refs/heads/${ref}`]);
+  f.prs.push({ number: 17, state: 'open', draft: true, body: `<!-- previous-lane:job=${id} -->`, head: { ref, repo: { full_name: repo } }, base: { ref: 'main' }, user: { login: 'fixture' } });
+  assert.equal((await f.call('plan')).status, 'held');
+  assert.equal((await f.call('prepare')).status, 'held');
+  assert.equal(f.prs.length, 1);
+}));
+
 test('delivery stays disabled without opt-in and fails closed on target drift after checks', () => fixture(async f => {
   await f.note(1, 'first');
   await writeFile(f.config, JSON.stringify({ ...f.settings, execution: { ...f.settings.execution, allowDraftWrites: false } }));
@@ -183,5 +193,5 @@ test('delivery stays disabled without opt-in and fails closed on target drift af
   };
   assert.equal((await f.call('deliver', { plan: p.planId })).status, 'held');
   assert.deepEqual(f.prs, []);
-  assert.equal(f.bareGit(['for-each-ref', '--format=%(refname)', 'refs/heads/upstream-scout']), '');
+  assert.equal(f.bareGit(['for-each-ref', '--format=%(refname)', 'refs/heads/patch-lookout']), '');
 }));

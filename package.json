@@ -1,6 +1,6 @@
 {
   "name": "patch-lookout",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/0xHayd3n/patch-lookout.git" },
@@ -8,8 +8,8 @@
   "description": "Find reproducible local fixes and useful external changes, then maintain one tested draft PR per destination",
   "type": "module",
   "engines": { "node": ">=22" },
-  "bin": { "patch-lookout": "./bin/scout.mjs", "upstream-scout": "./bin/scout.mjs" },
+  "bin": { "patch-lookout": "./bin/patch-lookout.mjs" },
   "files": ["bin", "src", "examples", "integrations", "skills", "test"],
-  "pi": { "skills": ["./skills/patch-lookout", "./skills/upstream-scout"] },
+  "pi": { "skills": ["./skills/patch-lookout"] },
   "scripts": { "test": "node --test" }
 }

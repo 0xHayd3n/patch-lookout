@@ -152,7 +152,7 @@ export async function execute(command, flags, dependencies = {}) {
   if (['review', 'event'].includes(command) && !flags.input) throw new Error('--input is required');
   const raw = await json(flags.config);
   const cfg = settings(raw);
-  const dir = resolve(flags['state-dir'] ?? join(dirname(resolve(flags.config)), '.upstream-scout'));
+  const dir = resolve(flags['state-dir'] ?? join(dirname(resolve(flags.config)), '.patch-lookout'));
   if (runner) return run(command, cfg.target, raw.execution, dir, new Set(cfg.sources.map(sourceIdentity)), flags, dependencies, cfg.sweep);
   if (command === 'sweep') {
     const { findings, ...result } = await sweepChecks(dir, cfg.target, cfg.sweep, dependencies);

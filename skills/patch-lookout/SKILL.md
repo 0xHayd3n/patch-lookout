@@ -7,7 +7,7 @@ compatibility: Node 22+, Git, and GitHub CLI for draft delivery. A host schedule
 
 # Patch Lookout
 
-Resolve the package root two directories above this skill. Use `node <package-root>/bin/scout.mjs`; examples below use `patch-lookout` for that command. The old `upstream-scout` command name still works as an alias. Read [setup and operation](../../README.md) and the [unattended runbook](../../integrations/t3-scout.md).
+Resolve the package root two directories above this skill. Use `node <package-root>/bin/patch-lookout.mjs`; examples below use `patch-lookout` for that command. Read [setup and operation](../../README.md) and the [unattended runbook](../../integrations/t3-runbook.md).
 
 ## Enable in chat
 
