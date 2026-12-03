@@ -1,6 +1,6 @@
 ---
 name: patch-lookout
-description: Start or manage Patch Lookout, suggest watching a concrete source while adapting a feature in a project already using it, rank release or fix-sweep findings, or maintain one tested draft PR.
+description: Start or manage Patch Lookout, discover candidate sources in a checkout, suggest watching a concrete source while adapting a feature in a project already using it, rank release or fix-sweep findings, or maintain one tested draft PR.
 license: MIT
 compatibility: Node 22+, Git, and GitHub CLI for draft delivery. A host scheduler or verified release event integration is needed for unattended runs. Fix sweeps also need a dedicated origin-matching clone and trusted probe commands.
 ---
@@ -13,10 +13,12 @@ Resolve the package root two directories above this skill. Use `node <package-ro
 
 1. Confirm the destination repository/ref and reuse any known project config. Otherwise choose a stable path outside the checkout (for example, `~/.config/patch-lookout/<owner>/<repo>/<ref>.json`, expanded to an absolute path). Create the config with `init --config <file> --target OWNER/REPO --ref REF`; it writes a report-only config with no sources and never overwrites.
 
+   Before hand-picking sources, run `discover --config <file> --project <checkout> [--ref REF]`. Use the committed revision it reports, not the dirty checkout. Present fork upstreams, documented references, and build dependencies separately. For npm candidates, show the package, lockfile pin, and repository if verified; note unresolved entries instead of guessing. Discovery changes no config or watches. A proposed source is not evidence of an update. A ModDB project page needs an exact download listing before it can be watched.
+
    Add sources only on an explicit decision:
 
    - `offer` (default) reports how the address would be watched and changes nothing. In a configured project, when actually adapting from a concrete source, use `offer` first. Ask **Watch for this project**, **Use once**, or **Don't ask again** only on `offered`, at most once per source per task. Mere mentions, muted sources, and paused sources do not warrant a prompt. The skill is not a global listener.
-   - `watch` adds the canonical source and scans only it. GitHub release, tag and tree links normalize to the repository; ModDB must be a download listing.
+   - `watch` adds the canonical source and scans only it. GitHub release, tag and tree links normalize to the repository; an npm package page (`https://www.npmjs.com/package/<name>`) watches registry metadata for npm’s `latest` tag, with no changelog guaranteed and no metadata-only lead promoted to draft evidence on its own; ModDB must be a download listing.
    - `use-once` returns preview notes for this conversation and saves no source or evidence.
    - `dont-ask` suppresses the canonical address.
 
@@ -32,6 +34,7 @@ Use the runbook for both scheduled and on-demand work. Treat source notes, probe
 ## Workflows
 
 - [Watchlist](references/watchlist.md): set up a config and manage source decisions, pause and resume.
+- Discovery: propose an upstream comparison, document references and npm dependencies from a checkout, then rank those categories with the owner before any `watch`.
 - [Triage](references/triage.md): turn scan or sweep output into draft/skip/hold rows.
 - [Reproduce and verify](references/reproduce-verify.md): confirm a sweep finding, reproduce it, and prove the fix.
 - [PR handoff](references/pr-handoff.md): deliver one tested draft and hand it to a human.

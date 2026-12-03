@@ -3,6 +3,7 @@ import { parseArgs } from 'node:util';
 import { execute } from '../src/lookout.mjs';
 
 const help = `patch-lookout init      --config <file> --target <owner/repo> --ref <branch>
+patch-lookout discover  --config <file> --project <checkout> [--ref <local ref>]
 patch-lookout watchlist --config <file>
 patch-lookout source    --config <file> --url <url> [--decision <offer|watch|use-once|dont-ask>]
 patch-lookout source    --config <file> --source <id> --decision <pause|resume>
@@ -24,7 +25,7 @@ Use --state-dir <directory> to set a different local state directory.`;
 try {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     config: { type: 'string' }, input: { type: 'string' }, queue: { type: 'boolean' },
-    target: { type: 'string' }, ref: { type: 'string' }, url: { type: 'string' }, source: { type: 'string' },
+    target: { type: 'string' }, ref: { type: 'string' }, project: { type: 'string' }, url: { type: 'string' }, source: { type: 'string' },
     'state-dir': { type: 'string' }, plan: { type: 'string' }, all: { type: 'boolean' }, feature: { type: 'string' }, decision: { type: 'string' }, reason: { type: 'string' }, help: { type: 'boolean', short: 'h' }
   } });
   if (values.help) console.log(help);

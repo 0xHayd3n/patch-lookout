@@ -34,12 +34,31 @@ flowchart TD
 For Pi-compatible agents (including T3's Pi runtime), install the pinned Git package and reload the agent session:
 
 ```sh
-pi install git:github.com/0xHayd3n/patch-lookout@v0.7.0
+pi install git:github.com/0xHayd3n/patch-lookout@v0.8.0
 ```
 
 In chat, say **“Enable Patch Lookout for this repo”** or invoke `/skill:patch-lookout`. For other agents, clone this repo, use the skill under [`skills/patch-lookout`](skills/patch-lookout/SKILL.md), or call `node bin/patch-lookout.mjs` from the checkout. Node 22+ is required; Git and authenticated GitHub CLI are also required for draft delivery. There is no hosted backend or npm registry install.
 
 Bite-size workflows: [watchlist and source decisions](skills/patch-lookout/references/watchlist.md), [triage](skills/patch-lookout/references/triage.md), [reproduce and verify](skills/patch-lookout/references/reproduce-verify.md), [PR handoff](skills/patch-lookout/references/pr-handoff.md).
+
+## Discover candidates
+
+`discover` reads a checkout you point at and proposes sources you may want to watch. It proposes; it opts nothing in.
+
+```sh
+patch-lookout discover --config /path/to/lookout.json --project /path/to/checkout [--ref REF]
+```
+
+- `--project` is the checkout to inspect and `--ref` the revision to describe. Without `--ref` it uses the local **committed** HEAD; uncommitted working-tree changes are not read.
+- **Fork upstreams** come from the configured comparison (`overlap.upstream`) or a Git remote named `upstream`. It does not guess a fork relationship from `origin`.
+- **Documentation references** come from selected tracked README/build/reference docs. Each suggestion links to a canonical watch address and quotes the original URL with its file and line. A ModDB project link is a reference only; choose a download listing to watch.
+- **Build dependencies** come from tracked npm manifests, including nested ones, and their npm v2/v3 `package-lock.json` entries. Reported versions are committed pins, not the contents of `node_modules`.
+- For a dependency whose lockfile resolution is the public npm registry, it proposes the canonical watch address `https://www.npmjs.com/package/<name>` and looks up npm repository metadata for the exact pinned version. Dependencies without a verified public npm resolution are not sent to npm: unresolved registry candidates are listed separately, and local `file:`, `link:`, and `workspace:` references are skipped.
+- **ModDB** keeps the existing rule: an exact public download listing, never a project page. A listing it cannot read is reported as unavailable.
+
+It proposes categories separately, so the configured upstream, the documentation references, the npm dependencies and a listing can each be accepted or ignored on their own; accepting a category is still a `source` decision (below), and nothing is watched until you make one.
+
+Discovery is bounded and has no side effects: no edits, no config write, no added watch, no script, package or tarball fetched (no `npm install`, no lifecycle scripts), and no GitHub token or other credential sent to npm. Use it before hand-picking sources. A candidate list is not evidence that a source changed.
 
 ## Set up in chat
 
@@ -71,9 +90,19 @@ The first scan collects at most five published releases per GitHub source; the a
 | `--decision` | Effect |
 | --- | --- |
 | `offer` (default) | Report how the address would be watched. No fetch and no config change. |
-| `watch` | Add the canonical source and scan only that source. GitHub release-tag, file and tree links normalize to the repository; ModDB must be a download listing. |
+| `watch` | Add the canonical source and scan only that source. GitHub release-tag, file and tree links normalize to the repository; an npm package page watches registry metadata for the latest stable tag; ModDB must be a download listing. |
 | `use-once` | Scan once for this conversation and return preview notes. Saves no source and no evidence. |
 | `dont-ask` | Persist suppression for the canonical address, so later offers skip it. |
+
+### npm packages
+
+An npm package page is watched as registry metadata, not as a changelog:
+
+```sh
+patch-lookout source --config /path/to/lookout.json --url https://www.npmjs.com/package/<name> --decision watch
+```
+
+This watches npm's `latest` tag for that package. `discover` separately reports the committed version when it can verify a lockfile entry. npm doesn't guarantee a changelog: a version change can be marked `hold` or `skip`, but a draft needs separate captured change evidence, such as release notes or a local reproducer. It never upgrades the package. `offer`, `use-once` and `dont-ask` behave as in the table.
 
 Pause a source without losing its history, resume it, or scan one active source:
 
@@ -89,6 +118,8 @@ patch-lookout scan --config /path/to/lookout.json --source upstream
 
 From v0.7, setups created with `init` start report-only with no sources; existing JSON configs keep working unchanged and `watchlist` lists them alongside any sources added in chat. `dont-ask` entries and pause state are local to that config file.
 
+Also new in v0.8: `discover` proposes sources from a checkout without changing the config, and an npm package page can be watched as registry metadata. Existing `sources` entries keep polling as before — discovery output stays a proposal until you accept a `source` decision, so no upgrade starts a new watch.
+
 From v0.4, keep your configuration, `.patch-lookout/` state and existing drafts. A waiting candidate reviewed on an older target commit must be re-ranked before `prepare`. If you are upgrading from before v0.4, use the command paths above and start with `.patch-lookout/`; finish any in-flight draft with the version that opened it. The runner holds the lane if it finds an older managed draft; it will not rename or replace that draft.
 
 ## Read-only by default
@@ -99,7 +130,7 @@ Create the config with `init` (above) or copy [`examples/sources.json`](examples
 patch-lookout scan --config /path/to/scout.json
 ```
 
-The first scan records up to five published GitHub releases per source, the public update section of each configured ModDB listing, and the pinned destination head and open PRs. Set `branch` on a GitHub source to include the **unreleased** range since the latest release. This is bounded, not a history import. Same-URL note edits can be new evidence. An unreadable or incomplete ModDB page is reported unavailable; nothing is guessed from RSS and no installer is fetched. An authenticated host may wake the scan using `event --input <verified-release-event.json>`: the CLI uses only an opted-in repo and release ID, fetching the notes directly from GitHub. Poll daily with `scan` when event delivery isn't available.
+The first scan records up to five published GitHub releases per source, the version npm's `latest` tag points to, the public update section of each configured ModDB listing, and the pinned destination head and open PRs. Set `branch` on a GitHub source to include the **unreleased** range since the latest release. This is bounded, not a history import. Same-URL note edits can be new evidence. An unreadable or incomplete ModDB page is reported unavailable; nothing is guessed from RSS and no installer is fetched. An authenticated host may wake the scan using `event --input <verified-release-event.json>`: the CLI uses only an opted-in repo and release ID, fetching the notes directly from GitHub. Poll daily with `scan` when event delivery isn't available.
 
 Give the scan to your agent. The agent compares behavior, inspects overlapping PRs, and ranks decisions. It writes a local review such as:
 
@@ -203,6 +234,6 @@ For unattended operation, follow the [T3 runbook](integrations/t3-runbook.md) or
 
 ## Verification and license
 
-`npm test` covers scan/event evidence, same-URL changes, duplicates, fix sweeps, scope checks, drift, interrupted delivery, and draft updates. Lifecycle fixtures also verify that backlog entries create no worktree, stale reviews must be refreshed after merge, a repair reuses the same worktree, and an exhausted candidate is archived before non-force cleanup. The initial GitHub smoke used a private synthetic fixture, not a real production checkout. It exercised both failed gates, a same-draft update, a lost create response, repeat delivery, and next-job promotion after an operator merge. A second private fixture found a settings-reset regression with zero watched sources, blocked a change that left it broken, and opened exactly one draft after the fix passed. These checks do not cover every organization ruleset, webhook provider, or long-running deployment.
+`npm test` covers discovery from committed manifests, npm polling without upgrades, scan/event evidence, same-URL changes, duplicates, fix sweeps, scope checks, drift, interrupted delivery, and draft updates. Lifecycle fixtures also verify that backlog entries create no worktree, stale reviews must be refreshed after merge, a repair reuses the same worktree, and an exhausted candidate is archived before non-force cleanup. The initial GitHub smoke used a private synthetic fixture, not a real production checkout. It exercised both failed gates, a same-draft update, a lost create response, repeat delivery, and next-job promotion after an operator merge. A second private fixture found a settings-reset regression with zero watched sources, blocked a change that left it broken, and opened exactly one draft after the fix passed. These checks do not cover every organization ruleset, webhook provider, or long-running deployment.
 
 MIT licensed. See [LICENSE](LICENSE).

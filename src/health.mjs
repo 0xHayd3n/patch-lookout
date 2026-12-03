@@ -3,7 +3,7 @@ import { mkdir, open, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { load, save } from './state.mjs';
 
-export const sourceIdentity = source => [source.kind, source.id, source.repository?.toLowerCase() ?? source.url].join(':');
+export const sourceIdentity = source => [source.kind, source.id, source.repository?.toLowerCase() ?? source.package ?? source.url].join(':');
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const fileFor = (dir, target, source) => join(dir, 'health', `${hash([target.repository.toLowerCase(), target.ref, sourceIdentity(source)])}.json`);
 const expose = ({ fingerprint, ...visible }) => visible;

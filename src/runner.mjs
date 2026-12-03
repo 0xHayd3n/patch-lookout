@@ -151,6 +151,7 @@ async function evidenceAt(ctx, sources, evidenceId, job, current) {
   if (typeof evidenceId !== 'string' || !id.test(evidenceId)) throw new Error('Use an evidence id from scan, sweep, or event');
   const e = await load(join(ctx.dir, 'evidence', `${evidenceId}.json`));
   if (!e?.notes || !(e.kind === 'local-check' ? matchingProbe(ctx.target, ctx.sweep, e) : sources.has(e.sourceKey))) throw new Error('No verified evidence for an opted-in source or probe');
+  if (e.kind === 'npm-version') throw new Error('npm version metadata alone cannot authorize a draft; use corroborating change evidence');
   if (current) {
     const prior = await verified(ctx, job, current);
     if ((prior?.evidenceIds ?? [job.proposal.evidenceId]).includes(evidenceId)) throw new Error('This evidence already reached the current draft');

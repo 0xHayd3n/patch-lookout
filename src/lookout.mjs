@@ -8,7 +8,9 @@ import { parked, save } from './state.mjs';
 import { aliasesFor, decide, inbox, recordInbox } from './inbox.mjs';
 import { candidatePaths, overlap } from './overlap.mjs';
 import { health, observe, sourceIdentity } from './health.mjs';
-import { init, readSource, sourceDecision, validRef, validRepo, watchlist } from './watchlist.mjs';
+import { init, muted, readSource, sourceDecision, validRef, validRepo, watchlist } from './watchlist.mjs';
+import { discover } from './discover.mjs';
+import { npmChanges } from './npm.mjs';
 
 const slug = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const idPattern = /^[a-f0-9]{64}$/;
@@ -56,7 +58,7 @@ async function saveEvidence(dir, target, source, item) {
   };
 }
 const reasonFor = error => String(error.message ?? 'Source could not be read').replace(/\s+/g, ' ').slice(0, 250);
-const fetchSource = (get, source, releaseId) => source.kind === 'github-releases' ? githubChanges(get, source, releaseId) : moddbChanges(get, source);
+const fetchSource = (get, source, releaseId) => source.kind === 'github-releases' ? githubChanges(get, source, releaseId) : source.kind === 'npm-package' ? npmChanges(get, source) : moddbChanges(get, source);
 
 async function scan(cfg, dir, get, { event, source } = {}) {
   if (source && !cfg.sources.some(s => s.id === source)) throw new Error('No source with that id');
@@ -124,6 +126,7 @@ async function reviewed(dir, cfg, { candidates }) {
     };
     if (source.localCheck) row.localCheck = source.localCheck;
     if (c.decision === 'draft') {
+      if (source.kind === 'npm-version') throw new Error('npm version metadata alone cannot authorize a draft; use corroborating change evidence');
       row.acceptance = required(c.acceptance, 'focused acceptance check');
       if (!['original', 'licensed'].includes(c.reuse)) throw new Error('A draft needs an original implementation or verified reuse rights');
       row.reuse = c.reuse;
@@ -184,7 +187,7 @@ async function queueOne(dir, target, candidates, reviewedSha) {
 export async function execute(command, flags, dependencies = {}) {
   const { get = publicGet } = dependencies;
   const runner = ['plan', 'prepare', 'deliver', 'resume'].includes(command);
-  if (!runner && !['init', 'source', 'watchlist', 'scan', 'sweep', 'event', 'review', 'inbox', 'decide', 'health'].includes(command)) throw new Error('Unknown command (see --help)');
+  if (!runner && !['init', 'discover', 'source', 'watchlist', 'scan', 'sweep', 'event', 'review', 'inbox', 'decide', 'health'].includes(command)) throw new Error('Unknown command (see --help)');
   if (!flags.config) throw new Error('--config is required');
   if (flags.queue && command !== 'review') throw new Error('--queue is only for review');
   if (['review', 'event'].includes(command) && !flags.input) throw new Error('--input is required');
@@ -193,6 +196,7 @@ export async function execute(command, flags, dependencies = {}) {
   const raw = await json(file);
   const cfg = settings(raw);
   const dir = resolve(flags['state-dir'] ?? join(dirname(file), '.patch-lookout'));
+  if (command === 'discover') return discover({ ...cfg, mutedSources: muted(raw) }, { project: flags.project, ref: flags.ref, get });
   if (command === 'source') return manageSource(dir, file, raw, flags, get);
   if (command === 'watchlist') return watchlist(raw, dir, cfg.target, cfg.sources);
   if (runner) return run(command, cfg.target, raw.execution, dir, new Set(cfg.sources.map(sourceIdentity)), flags, dependencies, cfg.sweep);

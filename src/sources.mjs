@@ -7,11 +7,11 @@ const first = value => clean(String(value ?? '').split('\n')[0]);
 
 export async function publicGet(address) {
   const url = new URL(address);
-  if (url.protocol !== 'https:' || url.port || url.username || url.password || !['api.github.com', 'www.moddb.com'].includes(url.hostname)) {
+  if (url.protocol !== 'https:' || url.port || url.username || url.password || !['api.github.com', 'www.moddb.com', 'registry.npmjs.org'].includes(url.hostname)) {
     throw new Error('Source is outside the supported public hosts');
   }
   const github = url.hostname === 'api.github.com';
-  const headers = github ? { accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' } : {
+  const headers = github ? { accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' } : url.hostname === 'registry.npmjs.org' ? { accept: 'application/json' } : {
     accept: 'text/html', 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
   };
   const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;

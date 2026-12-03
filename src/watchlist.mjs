@@ -3,6 +3,7 @@ import { link, mkdir, open, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { health } from './health.mjs';
 import { load, save } from './state.mjs';
+import { packagePage, validPackage } from './npm.mjs';
 
 const repoName = /^[\w.-]{1,100}\/[\w.-]{1,100}$/;
 const refName = /^[a-zA-Z0-9._/-]{1,180}$/;
@@ -22,6 +23,7 @@ export function readSource(s) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 5 || (s.branch != null && !validRef(s.branch))) throw new Error(`Invalid release limit or branch for ${s.id}`);
     return { kind: s.kind, id: s.id, repository: s.repository, limit, branch: s.branch, paused };
   }
+  if (s.kind === 'npm-package' && validPackage(s.package)) return { kind: s.kind, id: s.id, package: s.package, paused };
   if (s.kind === 'moddb-listing' && typeof s.url === 'string' && listing.test(s.url)) {
     return { kind: s.kind, id: s.id, url: s.url.replace(/\/$/, ''), paused };
   }
@@ -29,23 +31,29 @@ export function readSource(s) {
 }
 
 export function address(value) {
-  if (typeof value !== 'string' || value.length > 1000 || /[\\\u0000-\u0020\u007f]/.test(value)) throw new Error('Use a supported https:// GitHub repository or ModDB download listing URL');
+  const help = 'Use a supported HTTPS GitHub, npm package, or ModDB listing URL';
+  if (typeof value !== 'string' || value.length > 1000 || /[\\\u0000-\u0020\u007f]/.test(value)) throw new Error(help);
   let parsed;
-  try { parsed = new URL(value); } catch { throw new Error('Use a supported https:// GitHub repository or ModDB download listing URL'); }
+  try { parsed = new URL(value); } catch { throw new Error(help); }
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) throw new Error('Use a supported HTTPS URL without credentials or a port');
   if (parsed.hostname === 'github.com') {
     const [, owner, repo, sub] = parsed.pathname.split('/');
     const repository = `${owner ?? ''}/${(repo ?? '').replace(/\.git$/i, '')}`.toLowerCase();
     if (validRepo(repository) && (!sub || /^(releases|tree|blob|commit|pull|issues)$/.test(sub))) return { kind: 'github-releases', repository };
   }
+  if (parsed.hostname === 'www.npmjs.com' || parsed.hostname === 'npmjs.com') {
+    let match;
+    try { match = decodeURIComponent(parsed.pathname).match(/^\/package\/((?:@[^/]+\/)?[^/]+)(?:\/v\/[^/]+)?\/?$/); } catch {}
+    if (validPackage(match?.[1])) return { kind: 'npm-package', package: match[1] };
+  }
   if (parsed.hostname === 'www.moddb.com' || parsed.hostname === 'moddb.com') {
     const canonical = `https://www.moddb.com${parsed.pathname.toLowerCase().replace(/\/$/, '')}`;
     if (listing.test(canonical)) return { kind: 'moddb-listing', url: canonical };
   }
-  throw new Error('Only GitHub repository links and exact ModDB download listing URLs are supported');
+  throw new Error('Only GitHub repository links, npm package pages, and exact ModDB download listing URLs are supported');
 }
 
-const canonical = source => source.kind === 'github-releases' ? `https://github.com/${source.repository.toLowerCase()}` : source.url.toLowerCase();
+export const canonical = source => source.kind === 'github-releases' ? `https://github.com/${source.repository.toLowerCase()}` : source.kind === 'npm-package' ? packagePage(source.package) : source.url.toLowerCase();
 function nextId(info, sources) {
   const key = canonical(info);
   const base = key.split('/').at(-1).replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 64) || 'source';
@@ -71,7 +79,7 @@ export async function init(file, { target, ref }) {
   } finally { await rm(tmp, { force: true }); }
 }
 
-function muted(raw) {
+export function muted(raw) {
   if (raw.mutedSources == null) return [];
   if (!Array.isArray(raw.mutedSources) || raw.mutedSources.length > 250) throw new Error('mutedSources must be a list of up to 250 supported URLs');
   return [...new Set(raw.mutedSources.map(value => canonical(address(value))))];
